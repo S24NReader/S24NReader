@@ -1137,7 +1137,8 @@ function pageDate(d) {
   return first(['meta[property="article:published_time"]', 'meta[name="article:published_time"]', 'meta[property="og:published_time"]', 'meta[itemprop="datePublished"]'])
     || ldDate(d)
     || first(['meta[name="pubdate"]', 'meta[name="publish-date"]', 'meta[name="publish_date"]', 'meta[name="dc.date"]', 'meta[name="DC.date.issued"]', 'meta[name="date"]'])
-    || timeDate(d);
+    || timeDate(d)
+    || textDate(d);
 }
 // JSON-LD: تاريخ المقالة نفسها فقط (NewsArticle وBlogPosting وReport…)، لا تاريخ الصفحة العامة أو قائمة جانبية. يدعم @graph ومصفوفة @type
 function ldDate(d) {
@@ -1156,6 +1157,17 @@ function ldDate(d) {
     const t = v && parseDateLoose(v); if (t) return t;
   }
   return NaN;
+}
+// آخر احتياط: تاريخ وساعة مكتوبان نصاً (مثل سيريانيوز «29.11.2026 | 14:01»)، ويُقبل فقط إن ظهر مرة واحدة في الصفحة كلها
+function textDate(d) {
+  const b = d.body; if (!b) return NaN;
+  const parts = [], w = d.createTreeWalker(b, NodeFilter.SHOW_TEXT); for (let n; (n = w.nextNode());) if (!/^(SCRIPT|STYLE|NOSCRIPT)$/.test(n.parentNode.nodeName)) parts.push(n.nodeValue);
+  const s = parts.join('\n').replace(/[٠-٩]/g, c => c.charCodeAt(0) - 1632), found = new Set(); // نص كل عنصر منفصلاً كي لا تلتصق الأرقام
+  for (const m of s.matchAll(/(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](20\d\d)\s*[|،,\-–]?\s*(\d{1,2}):(\d\d)(?!\d)/g)) found.add(`${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')} ${m[4].padStart(2, '0')}:${m[5]}`);
+  for (const m of s.matchAll(/(?<!\d)(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\s*[|،,\-–T]?\s*(\d{1,2}):(\d\d)(?!\d)/g)) found.add(`${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')} ${m[4].padStart(2, '0')}:${m[5]}`);
+  if (found.size !== 1) return NaN; // لا تاريخ، أو أكثر من تاريخ (أخبار جانبية): لا نخمّن
+  const v = [...found][0], [Y, M, D] = v.slice(0, 10).split('-').map(Number);
+  return M >= 1 && M <= 12 && D >= 1 && D <= 31 ? parseDateLoose(v) : NaN; // بلا فارق توقيت: يُفهم بتوقيت الموقع المتعلَّم
 }
 // <time>: داخل المقالة أو المعلَّم datePublished، أو الوحيد في الصفحة؛ لا يؤخذ من الأخبار الجانبية
 function timeDate(d) {
@@ -1346,7 +1358,7 @@ async function ogFetch(id) {
 // الفشل لا يُنهي المحاولة: مهلة متزايدة، ثم توقف بعد 3 محاولات إن خلت الصفحة من تاريخ أو 6 إن فشلت الشبكة
 const DATE_Q = [], DATE_BUSY = new Set(); let DATE_RUN = 0;
 const DATE_WAIT = [5, 30, 120, 360, 720]; // دقائق
-function datePump() { while (DATE_RUN < 4 && DATE_Q.length) { const id = DATE_Q.shift(); if (DATE_BUSY.has(id)) continue; DATE_RUN++; DATE_BUSY.add(id); dateFetch(id).finally(() => { DATE_RUN--; DATE_BUSY.delete(id); datePump(); }); } }
+function datePump() { while (DATE_RUN < 4 && DATE_Q.length) { const id = DATE_Q.shift(); if (DATE_BUSY.has(id)) continue; DATE_RUN++; DATE_BUSY.add(id); dateFetch(id).finally(() => { DATE_RUN--; DATE_BUSY.delete(id); datePump(); if (!DATE_Q.length && !DATE_RUN) setTimeout(queueDates, 300); }); } } // فرغ الطابور: الدفعة التالية حتى ينتهي المتراكم
 function queueDates() {
   if (!workerUrl() || !navigator.onLine) return;
   const now = Date.now(), pend = [];
