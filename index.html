@@ -1320,7 +1320,7 @@ async function ogFetch(id) {
 }
 // جلب تاريخ النشر الحقيقي من صفحة كل خبر جديد في المواقع التي بلا RSS (مرة واحدة لكل خبر)
 const DATE_Q = []; let DATE_RUN = 0;
-function datePump() { while (DATE_RUN < 2 && DATE_Q.length) { DATE_RUN++; dateFetch(DATE_Q.shift()).finally(() => { DATE_RUN--; datePump(); }); } }
+function datePump() { while (DATE_RUN < 4 && DATE_Q.length) { DATE_RUN++; dateFetch(DATE_Q.shift()).finally(() => { DATE_RUN--; datePump(); }); } }
 async function dateFetch(id) {
   const it0 = ITEMS.get(id); if (!it0 || it0.dChk || !it0.link) return;
   let d, fu;
@@ -1411,7 +1411,7 @@ async function refreshFeed(feedId) {
     FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false };
     if (fresh.length) applyRuleActions(fresh);
     if (TOUCHED && !MANUAL && BOOTED && $('#items').scrollTop > 60 && prevMap.size > fresh.length) fresh.forEach(it => HELD.add(it.id)); // لا حجز في أول تحديث بعد الفتح ولا والقارئ في أعلى القائمة؛ ومصدر جديد بلا أخبار سابقة يدخل مباشرة
-    if (feed.type === 'html') { items.filter(it => it.est && !it.dChk).slice(0, 30).forEach(it => DATE_Q.push(it.id)); datePump(); }
+    if (feed.type === 'html') { items.filter(it => it.est && !it.dChk).slice(0, 30).reverse().forEach(it => { const i = DATE_Q.indexOf(it.id); if (i >= 0) DATE_Q.splice(i, 1); DATE_Q.unshift(it.id); }); datePump(); } // الأحدث أولاً ودون تكرار
   } catch (e) {
     FEED_STATUS[feedId] = { ...(FEED_STATUS[feedId] || {}), error: e.message, loading: false };
   }
