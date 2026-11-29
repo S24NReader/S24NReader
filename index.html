@@ -1042,7 +1042,7 @@ async function fetchText(url, opts = {}) {
   if (!w) throw new Error('لم يُضبط خادم الجلب بعد (الإعدادات ← خادم الجلب)');
   if (CONFIG.GAS_URL && GAS_HOSTS.has(hostOf(url))) return fetchViaGas(url);
   if (opts.feed) { const c = await fetchShared(url); if (c) return c; }
-  const r = await fetch(`${w}/fetch?url=${encodeURIComponent(url)}${opts.feed ? '&k=feed' : ''}`);
+  const r = await fetch(`${w}/fetch?url=${encodeURIComponent(url)}${opts.feed ? '&k=feed' : opts.head ? '&k=head' : ''}`);
   useCount('cf');
   if (!r.ok) {
     let j = {}; try { j = await r.json(); } catch {}
@@ -1307,7 +1307,7 @@ async function ogFetch(id) {
   const it0 = ITEMS.get(id); if (!it0 || it0.image || it0.noImg) return;
   let img = '';
   try {
-    const { text, finalUrl } = await fetchText(it0.link);
+    const { text, finalUrl } = await fetchText(it0.link, { head: 1 });
     const d = new DOMParser().parseFromString(text, 'text/html');
     const m = d.querySelector('meta[property="og:image"],meta[name="og:image"],meta[name="twitter:image"],meta[property="twitter:image"],link[rel="image_src"]');
     img = m ? absUrl(m.getAttribute('content') || m.getAttribute('href') || '', finalUrl) : '';
@@ -1324,7 +1324,7 @@ function datePump() { while (DATE_RUN < 2 && DATE_Q.length) { DATE_RUN++; dateFe
 async function dateFetch(id) {
   const it0 = ITEMS.get(id); if (!it0 || it0.dChk || !it0.link) return;
   let d, fu;
-  try { const r = await fetchText(it0.link); fu = r.finalUrl; d = new DOMParser().parseFromString(r.text, 'text/html'); }
+  try { const r = await fetchText(it0.link, { head: 1 }); fu = r.finalUrl; d = new DOMParser().parseFromString(r.text, 'text/html'); }
   catch (e) { const x = ITEMS.get(id); if (x) { x.dErr = 'تعذّر جلب الصفحة: ' + e.message; ogSave(x.feedId); refreshRender(); } return; } // نعيد المحاولة في تحديث لاحق
   const it = ITEMS.get(id) || it0; it.dChk = 1;
   DATE_HOST = hostOf(fu || it0.link); const t = pageDate(d);
