@@ -1229,7 +1229,7 @@ function scrapeLinks(doc, pageUrl) {
     if (SKIP_PATH.test(u.pathname) || /\.(jpe?g|png|gif|webp|pdf|mp4|mp3|zip)$/i.test(u.pathname)) continue;
     let title = txt(a.querySelector('h1,h2,h3,h4')) || txt(a) || a.getAttribute('title') || (a.querySelector('img') && a.querySelector('img').getAttribute('alt')) || '';
     if (title.length < 20) { // الاستعانة بنص الرابط (slug) كما في مواقع تكتب العنوان في الرابط
-      let slug = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '').replace(/\.\w+$/, '').replace(/[-_+]+/g, ' ').trim();
+      let slug = u.pathname.split('/').filter(Boolean).pop() || ''; try { slug = decodeURIComponent(slug); } catch { try { slug = decodeURIComponent(slug.replace(/%(?![0-9A-Fa-f]{2})/g, '%25')); } catch {} } slug = slug.replace(/\.\w+$/, '').replace(/[-_+]+/g, ' ').trim();
       if (/[؀-ۿ]/.test(slug) || slug.split(' ').length >= 4) title = title.length > slug.length ? title : slug;
     }
     if (title.length < 18 || title.length > 260 || title.split(/\s+/).length < 3) continue;
