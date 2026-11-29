@@ -840,6 +840,9 @@ function timeAgo(ms) {
   if (a < 86400 * 7) return rtf.format(Math.round(d / 86400), 'day');
   return new Date(ms).toLocaleDateString('ar', { day: 'numeric', month: 'short', year: a > 86400 * 300 ? 'numeric' : undefined });
 }
+// وقت النشر أولاً: الخبر الذي لم يُعرف وقت نشره بعد (est) لا يُعرض بوقت وصوله كأنه وقت نشر
+const tmTxt = it => it.est ? 'بانتظار وقت النشر' : timeAgo(it.date);
+const pubTxt = it => it.est ? 'وقت النشر غير معروف بعد' + (it.firstSeen ? ' (وصل ' + timeAgo(it.firstSeen) + ')' : '') : fullDate(it.date);
 const fullDate = ms => new Date(ms).toLocaleString('ar', { dateStyle: 'full', timeStyle: 'short' });
 const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
 const favicon = u => `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(hostOf(u))}`;
@@ -1130,13 +1133,34 @@ function parseDateLoose(s, host = DATE_HOST) {
 }
 // تاريخ النشر من صفحة المقالة نفسها (للمواقع التي بلا RSS)
 function pageDate(d) {
-  for (const sel of ['meta[property="article:published_time"]', 'meta[name="article:published_time"]', 'meta[property="og:published_time"]', 'meta[itemprop="datePublished"]', 'meta[name="pubdate"]', 'meta[name="publish-date"]', 'meta[name="date"]', 'meta[name="dc.date"]']) {
-    const m = d.querySelector(sel); const t = m && parseDateLoose(m.getAttribute('content')); if (t) return t;
-  }
+  const first = sels => { for (const sel of sels) { const m = d.querySelector(sel); const t = m && parseDateLoose(m.getAttribute('content')); if (t) return t; } return NaN; };
+  return first(['meta[property="article:published_time"]', 'meta[name="article:published_time"]', 'meta[property="og:published_time"]', 'meta[itemprop="datePublished"]'])
+    || ldDate(d)
+    || first(['meta[name="pubdate"]', 'meta[name="publish-date"]', 'meta[name="publish_date"]', 'meta[name="dc.date"]', 'meta[name="DC.date.issued"]', 'meta[name="date"]'])
+    || timeDate(d);
+}
+// JSON-LD: تاريخ المقالة نفسها فقط (NewsArticle وBlogPosting وReport…)، لا تاريخ الصفحة العامة أو قائمة جانبية. يدعم @graph ومصفوفة @type
+function ldDate(d) {
+  const isArt = t => [].concat(t || []).some(x => /Article|Posting|Report/i.test(String(x)));
+  const walk = (o, n) => {
+    if (!o || typeof o !== 'object' || n > 6) return '';
+    if (Array.isArray(o)) { for (const x of o) { const r = walk(x, n + 1); if (r) return r; } return ''; }
+    if (isArt(o['@type']) && typeof o.datePublished === 'string') return o.datePublished;
+    for (const k of ['@graph', 'mainEntity', 'mainEntityOfPage']) { const r = walk(o[k], n + 1); if (r) return r; }
+    return '';
+  };
   for (const sc of d.querySelectorAll('script[type="application/ld+json"]')) {
-    const m = (sc.textContent || '').match(/"datePublished"\s*:\s*"([^"]+)"/); const t = m && parseDateLoose(m[1]); if (t) return t;
+    const src = sc.textContent || ''; let v = '';
+    try { v = walk(JSON.parse(src), 0); }
+    catch { if (/"@type"\s*:\s*\[?\s*"[^"]*(Article|Posting|Report)/i.test(src)) { const m = src.match(/"datePublished"\s*:\s*"([^"]+)"/); v = m ? m[1] : ''; } } // JSON معطوب
+    const t = v && parseDateLoose(v); if (t) return t;
   }
-  const el = d.querySelector('article time[datetime], [itemprop="datePublished"][datetime], time[datetime]');
+  return NaN;
+}
+// <time>: داخل المقالة أو المعلَّم datePublished، أو الوحيد في الصفحة؛ لا يؤخذ من الأخبار الجانبية
+function timeDate(d) {
+  const all = d.querySelectorAll('time[datetime]');
+  const el = d.querySelector('[itemprop="datePublished"][datetime], article time[datetime], [class*="article"] time[datetime], [class*="post-meta"] time[datetime], [class*="entry-meta"] time[datetime]') || (all.length === 1 ? all[0] : null);
   return el ? parseDateLoose(el.getAttribute('datetime')) : NaN;
 }
 // بحث عن وسم بالاسم مع تجاهل البادئة (media:content, content:encoded…)
@@ -1318,18 +1342,36 @@ async function ogFetch(id) {
   const c = img && document.querySelector(`#items.cards .it[data-item="${CSS.escape(id)}"]`);
   if (c && !c.querySelector('.it-th')) c.insertAdjacentHTML('afterbegin', `<img class="it-th" src="${esc(it.image)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">`);
 }
-// جلب تاريخ النشر الحقيقي من صفحة كل خبر جديد في المواقع التي بلا RSS (مرة واحدة لكل خبر)
-const DATE_Q = []; let DATE_RUN = 0;
-function datePump() { while (DATE_RUN < 4 && DATE_Q.length) { DATE_RUN++; dateFetch(DATE_Q.shift()).finally(() => { DATE_RUN--; datePump(); }); } }
+// جلب تاريخ النشر الحقيقي من صفحة الخبر حين لا تذكره الخلاصة (المواقع بلا RSS، وأخبار RSS بلا pubDate)
+// الفشل لا يُنهي المحاولة: مهلة متزايدة، ثم توقف بعد 3 محاولات إن خلت الصفحة من تاريخ أو 6 إن فشلت الشبكة
+const DATE_Q = [], DATE_BUSY = new Set(); let DATE_RUN = 0;
+const DATE_WAIT = [5, 30, 120, 360, 720]; // دقائق
+function datePump() { while (DATE_RUN < 4 && DATE_Q.length) { const id = DATE_Q.shift(); if (DATE_BUSY.has(id)) continue; DATE_RUN++; DATE_BUSY.add(id); dateFetch(id).finally(() => { DATE_RUN--; DATE_BUSY.delete(id); datePump(); }); } }
+function queueDates() {
+  if (!workerUrl() || !navigator.onLine) return;
+  const now = Date.now(), pend = [];
+  for (const it of ITEMS.values()) {
+    if (!it.est || !it.link || DATE_BUSY.has(it.id)) continue;
+    if (it.dChk && it.dTry == null) { it.dChk = 0; it.dTry = 2; } // خبر من النسخة السابقة فُحص مرة بالطريقة القديمة: محاولة أخيرة بالطريقة الجديدة
+    if (!it.dChk && !(it.dNext > now)) pend.push(it);
+  }
+  pend.sort((a, b) => b.firstSeen - a.firstSeen).slice(0, 40).reverse().forEach(it => { const i = DATE_Q.indexOf(it.id); if (i >= 0) DATE_Q.splice(i, 1); DATE_Q.unshift(it.id); }); // الأحدث أولاً
+  datePump();
+}
+function dateFail(it, msg, net) {
+  it.dTry = (it.dTry || 0) + 1; it.dErr = msg;
+  if (it.dTry >= (net ? 6 : 3)) { it.dChk = 1; it.dNext = 0; it.dErr += ' (توقفت المحاولات بعد ' + it.dTry + ')'; }
+  else { it.dChk = 0; it.dNext = Date.now() + DATE_WAIT[Math.min(it.dTry, DATE_WAIT.length) - 1] * 60e3; }
+}
 async function dateFetch(id) {
-  const it0 = ITEMS.get(id); if (!it0 || it0.dChk || !it0.link) return;
+  const it0 = ITEMS.get(id); if (!it0 || !it0.est || it0.dChk || !it0.link) return;
   let d, fu;
   try { const r = await fetchText(it0.link, { head: 1 }); fu = r.finalUrl; d = new DOMParser().parseFromString(r.text, 'text/html'); }
-  catch (e) { const x = ITEMS.get(id); if (x) { x.dErr = 'تعذّر جلب الصفحة: ' + e.message; ogSave(x.feedId); refreshRender(); } return; } // نعيد المحاولة في تحديث لاحق
+  catch (e) { const x = ITEMS.get(id); if (x) { dateFail(x, 'تعذّر جلب الصفحة: ' + e.message, 1); ogSave(x.feedId); refreshRender(); } return; }
   const it = ITEMS.get(id) || it0; it.dChk = 1;
   DATE_HOST = hostOf(fu || it0.link); const t = pageDate(d);
-  if (t) { it.pDate = Math.min(t, Date.now() + 3600e3); it.date = it.pDate; it.est = 0; it.dErr = ''; }
-  else it.dErr = 'لم يُعثر على تاريخ في صفحة المقالة';
+  if (t) { it.pDate = Math.min(t, Date.now() + 3600e3); it.date = it.pDate; it.est = 0; it.dErr = ''; it.dTry = 0; it.dNext = 0; }
+  else dateFail(it, 'لم يُعثر على تاريخ في صفحة المقالة', 0);
   if (!it.image && !it.noImg) { const m = d.querySelector('meta[property="og:image"],meta[name="twitter:image"]'); const img = m ? absUrl(m.getAttribute('content') || '', fu) : ''; if (img) it.image = bigImg(img); }
   ogSave(it.feedId); refreshRender();
 }
@@ -1375,7 +1417,7 @@ async function refreshFeed(feedId) {
     const kept = FEED_SIG[feedId] === sig && !FEED_STATUS[feedId].error ? [...ITEMS.values()].filter(i => i.feedId === feedId) : [];
     if (kept.length) {
       const now = Date.now(); FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false };
-      IDB.put({ feedId, items: kept, fetchedAt: now, sig });
+      IDB.put({ feedId, items: kept, fetchedAt: now, sig }); queueDates();
       return refreshRender();
     }
     const p = parseDoc(text, finalUrl);
@@ -1397,7 +1439,7 @@ async function refreshFeed(feedId) {
       const item = {
         id, feedId, title: r.title || '(بلا عنوان)', link: r.link, author: r.author || '',
         date: isNaN(r.date) ? ((prev && prev.pDate) || firstSeen) : Math.min(r.date, now + 3600e3), firstSeen,
-        est: isNaN(r.date) && !(prev && prev.pDate) ? 1 : 0, pDate: prev && prev.pDate, dChk: prev && prev.dChk, dErr: prev && prev.dErr,
+        est: isNaN(r.date) && !(prev && prev.pDate) ? 1 : 0, pDate: prev && prev.pDate, dChk: prev && prev.dChk, dErr: prev && prev.dErr, dTry: prev && prev.dTry, dNext: prev && prev.dNext,
         html, text: plain(html).slice(0, 400), image: bigImg(r.image || firstImg(html, r.link || finalUrl)) || (prev && prev.image) || '', noImg: prev && prev.noImg, cats: [...new Set(r.cats || [])],
         full: prev && prev.full, fErr: prev && prev.fErr,
       };
@@ -1411,7 +1453,7 @@ async function refreshFeed(feedId) {
     FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false };
     if (fresh.length) applyRuleActions(fresh);
     if (TOUCHED && !MANUAL && BOOTED && $('#items').scrollTop > 60 && prevMap.size > fresh.length) fresh.forEach(it => HELD.add(it.id)); // لا حجز في أول تحديث بعد الفتح ولا والقارئ في أعلى القائمة؛ ومصدر جديد بلا أخبار سابقة يدخل مباشرة
-    if (feed.type === 'html') { items.filter(it => it.est && !it.dChk).slice(0, 30).reverse().forEach(it => { const i = DATE_Q.indexOf(it.id); if (i >= 0) DATE_Q.splice(i, 1); DATE_Q.unshift(it.id); }); datePump(); } // الأحدث أولاً ودون تكرار
+    queueDates(); // كل خبر لم يُعرف وقت نشره، من RSS أو من صفحة موقع
   } catch (e) {
     FEED_STATUS[feedId] = { ...(FEED_STATUS[feedId] || {}), error: e.message, loading: false };
   }
@@ -1669,7 +1711,7 @@ function dupRows(group, cur) {
   return group.map(x => { const f = S.feeds[x.feedId] || {};
     return `<div class="dup-r${isRead(x.id) ? '' : ' unread'}${x.id === cur ? ' cur' : ''}" data-item="${esc(x.id)}">
       <img src="${esc(favicon(f.siteUrl || f.url || x.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">
-      <span class="src">${esc(dupFeedName(x))}</span><span class="tm">${timeAgo(x.date)}</span>${x === first ? '<span class="first">الأول</span>' : ''}${x.id === cur ? '<span class="now">المعروض</span>' : ''}
+      <span class="src">${esc(dupFeedName(x))}</span><span class="tm">${tmTxt(x)}</span>${x === first ? '<span class="first">الأول</span>' : ''}${x.id === cur ? '<span class="now">المعروض</span>' : ''}
       <span class="t">${esc(x.title)}</span></div>`; }).join('');
 }
 
@@ -1924,13 +1966,13 @@ function renderList() {
       : `<button class="dup-b${dOpen ? ' open' : ''}" data-act="dup-open" data-id="${esc(gid)}">${ico('copy')}<span>نقلته أيضاً: ${esc(others.slice(0, 2).map(dupFeedName).join('، '))}${others.length > 2 ? ` <b dir="ltr">+${others.length - 2}</b>` : ''}</span>${ico('chev', 'dn')}</button>${dOpen ? `<div class="dup-list">${dupRows(dg, it.id)}</div>` : ''}`;
     return `<div class="it${s.r ? '' : ' unread'}${it.id === SEL ? ' sel' : ''}${hl ? ' hl' : ''}" data-item="${id}"${hl ? ` style="--hl:${esc(hl.color)}"` : ''}>${cards ? th : ''}
       <div class="it-main">
-        <div class="it-meta"><span class="dot"></span><img src="${esc(favicon(f.siteUrl || f.url || it.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'"><span class="src">${esc(f.title || hostOf(it.link))}</span><span class="tm">· ${timeAgo(it.date)}</span>
+        <div class="it-meta"><span class="dot"></span><img src="${esc(favicon(f.siteUrl || f.url || it.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'"><span class="src">${esc(f.title || hostOf(it.link))}</span><span class="tm">· ${tmTxt(it)}</span>
           ${(n => n ? `<span class="popn" title="قُرئ ${n} مرة في آخر 7 أيام">${ico('eye')}${fmtN(n)}</span>` : '')(popN(it))}<span class="it-flags">${pinned ? `<span title="مثبّت حتى تقرأه">${ico('pin', 'f-pin')}</span>` : ''}${s.s ? ico('star', 'f-star') : ''}${s.l ? ico('clock', 'f-later') : ''}</span>${chips}${cards ? dupLine : ''}</div>
         <div class="it-title">${esc(it.title)}</div>
         ${it.text && !cards ? `<div class="it-snip">${esc(it.text.slice(0, 180))}</div>` : ''}${cards ? '' : dupLine}
       </div>
       ${cards ? '' : th}
-      <div class="it-acts"><span class="it-time">${timeAgo(it.date)}</span><span class="sp"></span>
+      <div class="it-acts"><span class="it-time">${tmTxt(it)}</span><span class="sp"></span>
         <button class="ia" data-act="it-more" data-id="${id}" title="المزيد">${ico('more')}</button>
         <button class="ia" data-act="it-read" data-id="${id}" title="${s.r ? 'تعليم كغير مقروء' : 'تعليم كمقروء'}">${ico(s.r ? 'unread' : 'rdot')}</button>
         <button class="ia${s.l ? ' on' : ''}" data-act="it-later" data-id="${id}" title="${s.l ? 'إزالة من «للقراءة لاحقاً»' : 'حفظ للقراءة لاحقاً'}">${ico('clock')}</button>
@@ -2039,7 +2081,7 @@ function _renderReader(r) {
         ? `<button class="art-src-l" data-act="go-feed" data-id="${esc(it.feedId)}" title="كل أخبار هذا المصدر"><span>${esc(f.title)}</span>${ico('chl')}</button>`
         : `<span>${esc(f.title)}</span><button class="lnk art-fol" data-act="follow-src" data-u="${esc(siteOrigin(it.link))}">+ متابعة هذا المصدر</button>`}</div>
       <h1><a href="${esc(it.link)}" target="_blank" rel="noopener noreferrer">${esc(it.title)}</a></h1>
-      <div class="art-meta">${it.noDate ? 'من قائمة «الأكثر قراءة» في الموقع' : esc(fullDate(it.date))}${it.author ? ' · ' + esc(it.author) : ''} · ${readMinutes(it)} د قراءة</div>
+      <div class="art-meta">${it.noDate ? 'من قائمة «الأكثر قراءة» في الموقع' : esc(pubTxt(it))}${it.author ? ' · ' + esc(it.author) : ''} · ${readMinutes(it)} د قراءة</div>
       ${dg ? `<details class="art-dups"><summary>${ico('copy')}<b>نُشر هذا الخبر في ${dg.length} مصادر</b><span>الأول: ${esc(dupFeedName(dg.reduce((a, b) => b.date < a.date ? b : a)))}</span>${ico('chev', 'dn')}</summary><div class="dup-list">${dupRows(dg, it.id)}</div></details>` : ''}
       ${tg.length ? `<div class="art-tags">${tg.map(tid => `<span class="tagchip" data-view="tag" data-id="${esc(tid)}">${ico('tag')}${esc(S.tags[tid].name)}<button data-act="untag" data-id="${esc(tid)}" title="إزالة الوسم">${ico('x')}</button></span>`).join('')}</div>` : ''}
       ${note ? `<div class="art-note2"><div class="nh">${ico('note')}<b>${esc(note.by || 'ملاحظتي')}</b><span>${esc(fullDate(note.at))}</span><span class="sp"></span><button class="lnk" data-act="note">تعديل</button></div><div class="nt">${esc(note.text)}</div></div>` : ''}
@@ -2313,7 +2355,7 @@ function printArticle(pdf) {
     h1{font-size:25px;line-height:1.45;margin:6px 0}.m{color:#666;font-size:13px;margin-bottom:16px}img,video{max-width:100%;height:auto}
     .s{border-top:1px solid #ccc;margin-top:28px;padding-top:10px;font-size:12px;color:#666;word-break:break-all}${pdf ? '.tip{background:#fff6d6;border:1px solid #e8d48a;padding:8px 12px;border-radius:8px;font-size:13px}@media print{.tip{display:none}}' : ''}</style></head><body>
     ${pdf ? '<p class="tip">لحفظ المقالة PDF: اختر «حفظ بتنسيق PDF» (Save as PDF) في خانة الطابعة.</p>' : ''}
-    <div class="m">${esc(f.title || '')} · ${esc(fullDate(it.date))}${it.author ? ' · ' + esc(it.author) : ''}</div>
+    <div class="m">${esc(f.title || '')} · ${esc(pubTxt(it))}${it.author ? ' · ' + esc(it.author) : ''}</div>
     <h1>${esc(it.title)}</h1>${lead ? `<img src="${esc(lead)}" referrerpolicy="no-referrer">` : ''}<div>${body}</div>
     <div class="s">المصدر: ${esc(it.link)}<br>طُبعت من S24NReader</div>
     <script>window.onload=()=>setTimeout(()=>print(),400)<\/script></body></html>`);
@@ -2838,7 +2880,7 @@ function trRow(e, i, max) {
   const it = e.it, f = S.feeds[it.feedId] || { title: it.feedTitle || hostOf(it.link) };
   return `<li class="tr-r${isRead(it.id) ? '' : ' unread'}" data-item="${esc(it.id)}"><span class="tr-n${i < 3 ? ' hot' : ''}">${i + 1}</span>
     <div class="tr-m"><div class="tr-t">${esc(it.title)}</div>
-      <div class="tr-s">${e.favs || favImg(favOf(it))}<span class="src">${esc(e.src || f.title || '')}</span>${it.noDate ? '' : `<span>· ${timeAgo(it.date)}</span>`}</div>
+      <div class="tr-s">${e.favs || favImg(favOf(it))}<span class="src">${esc(e.src || f.title || '')}</span>${it.noDate ? '' : `<span>· ${tmTxt(it)}</span>`}</div>
       ${e.n != null ? `<div class="tr-q" title="${esc(e.tip || '')}"><i style="width:${Math.max(3, Math.round(e.n / max * 100))}%"></i></div>` : ''}</div>
     ${e.n != null ? `<span class="tr-v"><b>${fmtN(e.n)}</b><small>${e.unit}</small></span>` : ''}
     ${it.image ? `<img class="tr-th" src="${esc(it.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}</li>`;
@@ -2847,7 +2889,7 @@ function trBoard(E) {
   const max = Math.max(1, ...E.map(e => e.n || 0)), h = E[0], it = h.it, f = S.feeds[it.feedId] || { title: it.feedTitle || hostOf(it.link) };
   const hero = `<article class="tr-hero" data-item="${esc(it.id)}">${it.image ? `<div class="tr-hi"><img src="${esc(it.image)}" alt="" referrerpolicy="no-referrer" onerror="this.parentElement.remove()"></div>` : ''}
     <div class="tr-hb"><span class="tr-n hot">1</span><div class="tr-m"><h2>${esc(it.title)}</h2>
-      <div class="tr-s">${h.favs || favImg(favOf(it))}<span class="src">${esc(h.src || f.title || '')}</span>${it.noDate ? '' : `<span>· ${timeAgo(it.date)}</span>`}</div>
+      <div class="tr-s">${h.favs || favImg(favOf(it))}<span class="src">${esc(h.src || f.title || '')}</span>${it.noDate ? '' : `<span>· ${tmTxt(it)}</span>`}</div>
       ${it.text ? `<p>${esc(it.text.slice(0, 220))}</p>` : ''}${h.n != null ? `<div class="tr-hv"><b>${fmtN(h.n)}</b>${h.unit}</div>` : ''}</div></div></article>`;
   return `<div class="tr-grid"><div>${hero}</div>${E.length > 1 ? `<ol class="tr-list">${E.slice(1).map((e, i) => trRow(e, i + 1, max)).join('')}</ol>` : ''}</div>`;
 }
@@ -3054,7 +3096,7 @@ function dashRow(it, snip, extra = '') {
   return `<div class="dw-i${isRead(it.id) ? '' : ' unread'}" data-item="${esc(it.id)}">
     ${it.image ? `<img class="dw-th" src="${esc(it.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
     <div class="dw-m"><div class="dw-t">${esc(it.title)}</div>
-      <div class="dw-s"><img src="${esc(favicon(f.siteUrl || f.url || it.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'"><span class="src">${esc(f.title || hostOf(it.link))}</span><span>· ${timeAgo(it.date)}</span></div>
+      <div class="dw-s"><img src="${esc(favicon(f.siteUrl || f.url || it.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'"><span class="src">${esc(f.title || hostOf(it.link))}</span><span>· ${tmTxt(it)}</span></div>
       ${snip && it.text ? `<div class="dw-x">${esc(it.text.slice(0, 170))}</div>` : ''}${extra}</div></div>`;
 }
 const dwBox = (k, icon, title, sub, body, extra = '', wide = false) => `<section class="dw${wide ? ' wide' : ''}" data-w="${esc(k)}">
@@ -4196,7 +4238,7 @@ async function start() {
     FEED_STATUS[c.feedId] = { fetchedAt: c.fetchedAt, error: '' }; if (c.sig != null) FEED_SIG[c.feedId] = c.sig;
     (c.items || []).forEach(it => { ITEMS.set(it.id, it); if (it.full) FULLTEXT.set(it.id, it.full); });
   }
-  ITEMS_VER++;
+  ITEMS_VER++; queueDates();
   $('#auth').classList.add('hidden');
   VIEW = { type: setting('start') === 'all' ? 'all' : 'dash' }; SEL = null;
   renderAll(); showBanner(); setupTimer(); pruneStates(); usePrune(); usePresence();
