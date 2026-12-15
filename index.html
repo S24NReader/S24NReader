@@ -1075,8 +1075,9 @@ async function fetchText(url, opts = {}) {
   return { text: await r.text(), finalUrl: r.headers.get('X-Final-Url') || url };
 }
 // الجلب المشترك: خادم الجلب يجدّد كل خلاصة مرة للجميع ويحفظها في R2 (f/<مفتاح>.json)،
-// فيقرؤها التطبيق مباشرة من الرابط العام دون طلب على الخادم. أقدم من 6 دقائق ← عبر خادم الجلب كالمعتاد
-const SHARED_MAX = 6 * 60e3;
+// فيقرؤها التطبيق مباشرة من الرابط العام دون طلب على الخادم. أقدم من 11 دقيقة ← عبر خادم الجلب كالمعتاد
+// (المهمة المجدولة كل دقيقة تجدّد 8 خلاصات، فتبقى أعمار النسخ نحو 8 دقائق لـ 60 مصدراً)
+const SHARED_MAX = 11 * 60e3;
 async function sharedKey(u) { const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(u)); return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32); }
 async function fetchShared(url) {
   const base = (CONFIG.FEEDS_CDN || '').replace(/\/+$/, ''); if (!base || !(window.crypto && crypto.subtle)) return null;
