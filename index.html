@@ -120,6 +120,16 @@ body.feed-dragging .nav-i:hover{background:none}
 .folder.collapsed>.nav-i .chev{transform:rotate(90deg)}
 .folder.collapsed>.kids{display:none}
 .kids{padding-inline-start:14px}
+/* شجرة المجلدات: خط يصل كل فرع بأصله، ولون خفيف لكل مستوى */
+.folder{--lv:var(--ac)}
+.folder .folder{--lv:var(--later)}
+.folder>.kids{--tl:color-mix(in srgb,var(--fc,var(--lv)) 70%,var(--line));margin-inline-start:17px;padding-inline-start:12px;background:color-mix(in srgb,var(--fc,var(--lv)) 5%,transparent);border-radius:0 0 8px 8px}
+.folder>.kids>*{position:relative}
+.folder>.kids>*::before{content:'';position:absolute;inset-inline-start:-12px;top:0;bottom:0;border-inline-start:1.5px solid var(--tl);pointer-events:none}
+.folder>.kids>*::after{content:'';position:absolute;inset-inline-start:-12px;top:19px;width:10px;border-top:1.5px solid var(--tl);pointer-events:none}
+.folder>.kids>:last-child::before{bottom:auto;height:19px}
+.folder>.kids>.side-foot{margin:0;padding:7px 10px}
+.nav-i .nsrc{font-size:11px;line-height:1;color:var(--tx3);border:1px solid var(--line);border-radius:999px;padding:3px 6px;flex:none;font-variant-numeric:tabular-nums}
 .side-foot{margin-top:14px;padding:10px;font-size:12px;color:var(--tx3)}
 .side-foot.acct{display:flex;flex-direction:column;align-items:flex-start;gap:8px;border-top:1px solid var(--line);padding-top:14px}
 .side-foot.acct .lbl{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr}
@@ -1917,12 +1927,13 @@ function renderSide(force) {
     const errs = Object.keys(S.feeds).filter(id => !isPaused(S.feeds[id]) && FEED_STATUS[id] && FEED_STATUS[id].error).length;
     if (errs) h += `<button class="p-alert" data-act="feed-errors">${ico('alert')}<span>${errs === 1 ? 'مصدر واحد لا يُحدَّث' : errs + ' مصادر لا تُحدَّث'} — اضغط للتفاصيل</span></button>`;
     h += nav('all', 'inbox', 'كل المقالات', total) + nav('trend', 'flame', 'الرائج');
+    const srcN = {}; Object.values(S.feeds).forEach(f => { for (let id = f.folder || '', k = 0; id && S.folders[id] && k < 5; id = parentOf(id), k++) srcN[id] = (srcN[id] || 0) + 1; });   // عدد المصادر في المجلد وفروعه
     const folderBlock = ([fid, fo]) => {
-      const n = UC.folder[fid] || 0, subs = foldersSorted(fid), feeds = feedsInFolder(fid).map(feedRow).join('');
-      return `<div class="folder${collapsed.has(fid) ? ' collapsed' : ''}" data-fid="${esc(fid)}">
+      const n = UC.folder[fid] || 0, subs = foldersSorted(fid), feeds = feedsInFolder(fid).map(feedRow).join(''), ns = srcN[fid] || 0;
+      return `<div class="folder${collapsed.has(fid) ? ' collapsed' : ''}" data-fid="${esc(fid)}"${fo.color ? ` style="--fc:${esc(fo.color)}"` : ''}>
         <div class="nav-i${act('folder', fid)}${n ? ' has-unread' : ''}" data-view="folder" data-id="${esc(fid)}" data-drag="folder">
           <span data-act="toggle-folder" data-id="${esc(fid)}" style="display:grid">${ico('chev', 'chev')}</span><span class="fico" style="${fo.color ? `color:${esc(fo.color)}` : ''}">${ico('folder')}</span>
-          <span class="lbl">${esc(fo.name)}</span><span class="cnt">${n || ''}</span>${subs.length ? (foldAllOpen(fid) ? `<button class="fold" data-act="fold-all" data-id="${esc(fid)}" title="إغلاق الكل">${ico('fold')}</button>` : `<button class="fold" data-act="fold-all" data-id="${esc(fid)}" title="فتح الكل">${ico('unfold')}</button>`) : ''}
+          <span class="lbl">${esc(fo.name)}</span><span class="nsrc" title="عدد المصادر في هذا المجلد${subs.length ? ' وفروعه' : ''}">${ns}</span><span class="cnt">${n || ''}</span>${subs.length ? (foldAllOpen(fid) ? `<button class="fold" data-act="fold-all" data-id="${esc(fid)}" title="إغلاق الكل">${ico('fold')}</button>` : `<button class="fold" data-act="fold-all" data-id="${esc(fid)}" title="فتح الكل">${ico('unfold')}</button>`) : ''}
           <button class="more" data-act="folder-menu" data-id="${esc(fid)}">${ico('more')}</button></div>
         <div class="kids">${subs.map(folderBlock).join('')}${feeds || (subs.length ? '' : '<div class="side-foot">لا مصادر</div>')}</div></div>`;
     };
