@@ -671,7 +671,7 @@ textarea.in{height:auto;min-height:80px;padding:10px 12px;resize:vertical}
 .ms-row img{width:18px;height:18px;border-radius:4px;flex:none}
 .ms-row .rb{flex:1;min-width:0}
 .ms-row code,.ms-cand code{font-size:12px;direction:ltr;unicode-bidi:isolate;color:var(--tx2);word-break:break-all}
-.ms-row .ok{color:var(--ac)}.ms-row .bad{color:var(--danger)}
+.ms-row .ok{color:var(--ac)}.ms-row .bad,.hint .bad{color:var(--danger)}
 .ms-cand{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:10px}
 .ms-cand h5{margin:0 0 4px;font-size:14px;display:flex;align-items:center;gap:8px}
 .ms-cand ol{margin:6px 0 8px;padding-inline-start:22px;font-size:13px;color:var(--tx2)}
@@ -893,7 +893,7 @@ const workerUrl = () => (CONFIG.WORKER_URL || lsGet('s24r_worker', '') || '').re
 const DEFAULT_SETTINGS = { theme: 'auto', refreshMin: 15, autoRead: true, view: 'list', listFilter: 'unread', sort: 'new', start: 'dash', dup: 'mid', dupRead: true, dupPref: '' };
 let S = { folders: {}, feeds: {}, rules: {}, states: {}, saved: {}, drafts: {}, tags: {}, itags: {}, notes: {}, settings: { ...DEFAULT_SETTINGS } };
 const ITEMS = new Map();          // id → مقالة
-const FEED_STATUS = {};           // feedId → {fetchedAt, error, loading}
+const FEED_STATUS = {};           // feedId → {fetchedAt, error, loading, via: r2|cf|gas, code, kind, cf, errAt, fails}
 const FULLTEXT = new Map();       // id → html
 let VIEW = { type: 'all' };       // dash | all | starred | later | drafts | folder | feed | rule | tag
 let SEL = null;                   // المقالة/المسودة المختارة
@@ -1059,20 +1059,20 @@ async function fetchText(url, opts = {}) {
   const w = workerUrl();
   if (!w) throw new Error('لم يُضبط خادم الجلب بعد (الإعدادات ← خادم الجلب)');
   if (CONFIG.GAS_URL && GAS_HOSTS.has(hostOf(url))) return fetchViaGas(url);
-  if (opts.feed) { const c = await fetchShared(url); if (c) return c; }
+  if (opts.feed) { const c = await fetchShared(url); if (c) return { ...c, via: 'r2' }; }
   const r = await fetch(`${w}/fetch?url=${encodeURIComponent(url)}${opts.feed ? '&k=feed' : opts.head ? '&k=head' : ''}`);
   useCount('cf');
   if (!r.ok) {
     let j = {}; try { j = await r.json(); } catch {}
     const map = { invalid_url: 'رابط غير صالح', upstream_status: 'الموقع أعاد خطأ ' + (j.status || ''), fetch_failed: 'تعذّر الوصول إلى الموقع', too_large: 'الصفحة كبيرة جداً', unsupported_type: 'نوع محتوى غير مدعوم', origin_not_allowed: 'هذا النطاق غير مسموح في خادم الجلب' };
      if (CONFIG.GAS_URL && j.error === 'upstream_status' && [401, 403, 429, 503].includes(j.status)) {
-      const res = await fetchViaGas(url);
+      let res; try { res = await fetchViaGas(url); } catch (e2) { e2.cf = j.status; throw e2; } // رفضه Cloudflare ثم فشل Google أيضاً (للوحة حالة المصادر)
       GAS_HOSTS.add(hostOf(url)); lsSet('s24r_gas_hosts', [...GAS_HOSTS]);
       return res;
     }
-    throw new Error(map[j.error] || ('خطأ ' + r.status));
+    throw Object.assign(new Error(map[j.error] || ('خطأ ' + r.status)), { code: j.status || (j.error ? 0 : r.status), kind: j.error });
   }
-  return { text: await r.text(), finalUrl: r.headers.get('X-Final-Url') || url };
+  return { text: await r.text(), finalUrl: r.headers.get('X-Final-Url') || url, via: 'cf' };
 }
 // الجلب المشترك: خادم الجلب يجدّد كل خلاصة مرة للجميع ويحفظها في R2 (f/<مفتاح>.json)،
 // فيقرؤها التطبيق مباشرة من الرابط العام دون طلب على الخادم. أقدم من 11 دقيقة ← عبر خادم الجلب كالمعتاد
@@ -1095,8 +1095,8 @@ async function fetchViaGas(url) {
   const r = await fetch(`${CONFIG.GAS_URL}?url=${encodeURIComponent(url)}`);
   useCount('gas');
   let j = {}; try { j = await r.json(); } catch {}
-  if (!j.ok) throw new Error(j.status ? 'الموقع أعاد خطأ ' + j.status : 'تعذّر الوصول إلى الموقع');
-  return { text: j.text, finalUrl: url };
+  if (!j.ok) throw Object.assign(new Error(j.status ? 'الموقع أعاد خطأ ' + j.status : 'تعذّر الوصول إلى الموقع'), { code: j.status || 0, kind: 'gas' });
+  return { text: j.text, finalUrl: url, via: 'gas' };
 }
 
 const absUrl = (u, base) => { try { const x = new URL(u, base); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; } };
@@ -1439,12 +1439,12 @@ async function refreshFeed(feedId) {
   const feed = S.feeds[feedId]; if (!feed) return;
   FEED_STATUS[feedId] = { ...(FEED_STATUS[feedId] || {}), loading: true };
   try {
-    const { text, finalUrl } = await fetchText(feed.url, { feed: true }); DATE_HOST = hostOf(finalUrl);
+    const { text, finalUrl, via } = await fetchText(feed.url, { feed: true }); DATE_HOST = hostOf(finalUrl);
     // الخلاصة لم تتغير منذ آخر جلب: لا نعيد تحليل أخبارها وتنقيتها (أثقل ما في التحديث)
     const sig = hash(finalUrl + '|' + text);
     const kept = FEED_SIG[feedId] === sig && !FEED_STATUS[feedId].error ? [...ITEMS.values()].filter(i => i.feedId === feedId) : [];
     if (kept.length) {
-      const now = Date.now(); FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false };
+      const now = Date.now(); FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false, via };
       IDB.put({ feedId, items: kept, fetchedAt: now, sig }); queueDates();
       return refreshRender();
     }
@@ -1478,12 +1478,13 @@ async function refreshFeed(feedId) {
     for (const it of ITEMS.values()) if (it.feedId === feedId) ITEMS.delete(it.id);
     items.forEach(it => { ITEMS.set(it.id, it); if (it.full && !FULLTEXT.has(it.id)) FULLTEXT.set(it.id, it.full); }); ITEMS_VER++;
     FEED_SIG[feedId] = sig; IDB.put({ feedId, items, fetchedAt: now, sig });
-    FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false };
+    FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false, via };
     if (fresh.length) applyRuleActions(fresh);
     if (TOUCHED && !MANUAL && BOOTED && $('#items').scrollTop > 60 && prevMap.size > fresh.length) fresh.forEach(it => HELD.add(it.id)); // لا حجز في أول تحديث بعد الفتح ولا والقارئ في أعلى القائمة؛ ومصدر جديد بلا أخبار سابقة يدخل مباشرة
     queueDates(); // كل خبر لم يُعرف وقت نشره، من RSS أو من صفحة موقع
   } catch (e) {
-    FEED_STATUS[feedId] = { ...(FEED_STATUS[feedId] || {}), error: e.message, loading: false };
+    const o = FEED_STATUS[feedId] || {}; // آخر نجاح وطريقه يبقيان، ويُعدّ الفشل المتتالي
+    FEED_STATUS[feedId] = { ...o, error: e.message, code: e.code || 0, kind: e.kind || '', cf: e.cf || 0, errAt: Date.now(), fails: (o.fails || 0) + 1, loading: false };
   }
   refreshRender();
 }
@@ -1501,7 +1502,7 @@ function manualRefresh() { HELD.clear(); scheduleRender(); MANUAL = true; if (!R
 function showNew() { HELD.clear(); renderList(); $('#items').scrollTop = 0; }
 ['wheel', 'touchstart', 'pointerdown', 'pointermove', 'keydown'].forEach(ev => $('#items').addEventListener(ev, () => { TOUCHED = true; }, { passive: true }));
 $('#items').addEventListener('scroll', e => { if (HELD.size && e.target.scrollTop < 5) { HELD.clear(); scheduleRender(); } }, { passive: true }); // عاد إلى أعلى القائمة: يدخل المحجوز وحده
-function refreshRender() { if (_rfT) return; _rfT = setTimeout(() => { _rfT = 0; _rfAt = Date.now(); scheduleRender(); }, Math.max(0, 700 - (Date.now() - _rfAt))); }
+function refreshRender() { if (_rfT) return; _rfT = setTimeout(() => { _rfT = 0; _rfAt = Date.now(); scheduleRender(); shFill(); }, Math.max(0, 700 - (Date.now() - _rfAt))); }
 async function refreshAll() {
   if (REFRESHING) return;
   // انتهت مدة الإيقاف: يُمسح الحقل فيعود المصدر إلى الجلب العادي
@@ -3187,7 +3188,7 @@ function dashWidget(k, UC) {
         <img src="${esc(favicon(f.siteUrl || f.url))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">
         <span class="lbl">${esc(f.title || hostOf(f.url))}</span>${err ? '<span class="bad">متوقف</span>' : ''}<span class="cnt">${n || ''}</span></div>`).join('')
       + `<div class="dw-foot"><span>${feeds.length} مصدر${errs ? ` · <b style="color:var(--danger)">${errs} متوقف</b>` : ''}</span><span class="sp" style="flex:1"></span><span>${last ? 'آخر تحديث ' + timeAgo(last) : ''}</span></div>`;
-    return dwBox(k, ico('rss'), 'حالة المصادر', '', body, `<button class="lnk" data-act="rail" data-k="feeds">كل المصادر</button>`);
+    return dwBox(k, ico('rss'), 'حالة المصادر', '', body, `<button class="lnk" data-act="src-health">التفاصيل والأسباب</button> <button class="lnk" data-act="rail" data-k="feeds">كل المصادر</button>`);
   }
   return '';
 }
@@ -3298,10 +3299,36 @@ async function meMenu(anchor) {
   else if (c === 'theme') toggleTheme();
   else if (c === 'logout') logout();
 }
-async function feedErrMenu(anchor) {
-  const errs = Object.entries(S.feeds).filter(([id]) => FEED_STATUS[id] && FEED_STATUS[id].error);
-  const c = await popMenu(anchor, errs.map(([id, f]) => ({ k: id, icon: 'alert', label: `${esc(f.title || hostOf(f.url))} <small style="color:var(--tx3)">— ${esc(FEED_STATUS[id].error)}</small>` })));
-  if (c) setView({ type: 'feed', id: c });
+// لوحة حالة المصادر: من نتائج الجلب التي يملكها التطبيق أصلاً في هذا الجهاز، فلا تضيف أي طلب على الخادم أو الحصة
+const VIA_TXT = { r2: 'من النسخة المشتركة', cf: 'عبر خادم الجلب', gas: 'عبر Google (الموقع يحجب Cloudflare)' };
+function errWhy(s) {
+  const c = +s.code || +((String(s.error || '').match(/\b([1-5]\d\d)\b/) || [])[1]) || 0;
+  let t = s.kind === 'fetch_failed' ? 'تعذّر الوصول إلى الموقع: مهلة أو انقطاع' : c === 401 || c === 403 ? `الموقع يرفض الجلب (${c})` : c === 404 || c === 410 ? `رابط الخلاصة لم يعد موجوداً (${c})` : c === 429 ? 'الموقع يحدّ عدد الطلبات (429)'
+    : c >= 500 ? `الموقع معطّل أو مضغوط الآن (${c})`
+    : /Failed to fetch|NetworkError|Load failed/i.test(s.error || '') ? 'تعذّر الاتصال بخادم الجلب' : s.error;
+  if (s.cf) t += ` · رفضه Cloudflare (${s.cf}) ثم فشل Google أيضاً`;
+  return t;
+}
+function shRows() {
+  const rank = r => r.err ? 0 : r.pz ? 3 : r.s.via === 'gas' ? 1 : 2;
+  const rows = Object.entries(S.feeds).map(([id, f]) => { const s = FEED_STATUS[id] || {}, pz = isPaused(f); return { id, f, s, pz, err: !pz && !!s.error }; })
+    .sort((a, b) => rank(a) - rank(b) || (b.s.fails || 0) - (a.s.fails || 0) || (a.f.title || '').localeCompare(b.f.title || '', 'ar'));
+  const n = { bad: rows.filter(r => r.err).length, gas: rows.filter(r => !r.err && !r.pz && r.s.via === 'gas').length, pz: rows.filter(r => r.pz).length };
+  const head = `<div class="hint" style="margin-bottom:6px">${rows.length - n.bad - n.pz} يعمل${n.gas ? ` (منها ${n.gas} عبر Google)` : ''}${n.bad ? ` · <b class="bad">${n.bad} متوقف</b>` : ''}${n.pz ? ` · ${n.pz} موقوف مؤقتاً` : ''}</div>`;
+  return head + rows.map(({ id, f, s, pz, err }) => {
+    const st = pz ? '<span>موقوف مؤقتاً</span>' : s.loading ? '<span>يُحدَّث الآن…</span>' : err ? '<span class="bad">متوقف</span>' : s.fetchedAt ? '<span class="ok">يعمل</span>' : '<span>لم يُجلب بعد</span>';
+    const meta = [s.via && VIA_TXT[s.via], s.fetchedAt ? 'آخر نجاح ' + timeAgo(s.fetchedAt) : err ? 'لم ينجح منذ فتح التطبيق' : '', err && s.fails > 1 ? `فشل ${s.fails} مرات متتالية` : ''].filter(Boolean).join(' · ');
+    return `<div class="ms-row">${favImg(favicon(f.siteUrl || f.url))}<div class="rb"><b>${esc(f.title || hostOf(f.url))}</b>${f.title && !f.title.includes(hostOf(f.url)) ? ` <span class="hint" dir="ltr">${esc(hostOf(f.url))}</span>` : ''} · ${st}
+      ${meta ? `<div class="hint">${esc(meta)}</div>` : ''}${err ? `<div class="hint bad">${esc(errWhy(s))}${s.errAt ? ' · ' + timeAgo(s.errAt) : ''}</div>` : ''}</div>
+      ${err ? `<button class="ibtn" data-act="refresh-one" data-id="${esc(id)}" title="إعادة المحاولة الآن">${ico('refresh')}</button>` : ''}
+      <button class="ibtn" data-act="sh-open" data-id="${esc(id)}" title="عرض أخبار المصدر">${ico('rss')}</button></div>`;
+  }).join('');
+}
+function shFill() { const b = $('#sh-l'); if (b) b.innerHTML = shRows(); }
+function srcHealth() {
+  const last = lsGet('s24r_last_refresh', 0);
+  modal('حالة المصادر', `<p class="hint" style="margin:0 0 10px">من نتائج الجلب في هذا الجهاز${last ? '، آخر تحديث كامل ' + timeAgo(last) : ''}. لا تضيف أي طلب على الخادم.</p><div id="sh-l" style="max-height:62vh;overflow:auto">${shRows()}</div>`,
+    `<button class="btn" data-act="close-modal">إغلاق</button>`);
 }
 // إذا أعاد الزر المستخدمَ إلى وضع جهازه نفسه، يرجع الإعداد إلى «تلقائي» فلا يضيع بضغطة
 function toggleTheme() { const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; Store.write('settings/theme', next === (mq.matches ? 'dark' : 'light') ? 'auto' : next); applyTheme(); renderSide(); }
@@ -4103,7 +4130,8 @@ document.addEventListener('click', async e => {
       case 'm-sort': Store.write('settings/sort', t.dataset.v); renderList(); break;
       case 'refresh': manualRefresh(); break;
       case 'show-new': showNew(); break;
-      case 'refresh-one': refreshFeed(id); break;
+      case 'refresh-one': refreshFeed(id); shFill(); break;
+      case 'sh-open': closeModal(); setView({ type: 'feed', id }); break;
       case 'add-feed': openAddFeed(); break;
       case 'quick-add': quickAdd(t.dataset.url, t.dataset.title); break;
       case 'af-check': checkFeedUrl(); break;
@@ -4113,7 +4141,7 @@ document.addEventListener('click', async e => {
       case 'rail': railGo(t.dataset.k); break;
       case 'toggle-panel': togglePanel(); break;
       case 'me-menu': meMenu(t); break;
-      case 'feed-errors': feedErrMenu(t); break;
+      case 'feed-errors': case 'src-health': srcHealth(); break;
       case 'tag-new': { const n = prompt('اسم الوسم الجديد'); const tid = n && createTag(n); if (tid) setView({ type: 'tag', id: tid }); break; }
       case 'it-read': KEEP_VIS.add(id); toggleFlag(id, 'r'); break;
       case 'it-later': toggleFlag(id, 'l'); break;
