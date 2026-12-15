@@ -1352,7 +1352,7 @@ async function ogFetch(id) {
     const d = new DOMParser().parseFromString(text, 'text/html');
     const m = d.querySelector('meta[property="og:image"],meta[name="og:image"],meta[name="twitter:image"],meta[property="twitter:image"],link[rel="image_src"]');
     img = m ? absUrl(m.getAttribute('content') || m.getAttribute('href') || '', finalUrl) : '';
-  } catch { return; } // خطأ في الشبكة: نعيد المحاولة في جلسة لاحقة
+  } catch (e) { if (/^الموقع أعاد خطأ/.test(e.message)) { const x = ITEMS.get(id) || it0; x.noImg = 1; ogSave(x.feedId); } return; } // رفض الموقع: لا نعيد؛ خطأ الشبكة: نعيد في جلسة لاحقة
   const it = ITEMS.get(id) || it0; // قد يكون التحديث استبدل كائن المقالة أثناء الجلب
   if (img) it.image = bigImg(img); else it.noImg = 1;
   ogSave(it.feedId);
