@@ -1267,6 +1267,32 @@ function discoverFeeds(doc, url) {
     .map(l => ({ title: l.getAttribute('title') || '', url: absUrl(l.getAttribute('href'), url) }))
     .filter(f => f.url && !/comments/i.test(f.url));
 }
+// روابط ظاهرة في الصفحة تشبه الخلاصات (أيقونة RSS في التذييل مثلاً) لمواقع لا تعلن خلاصتها في <head>
+const FEED_HREF = /(\/(feed|rss|atom)\/?$|\.(rss|atom)$|\/rss[\w-]*\.xml$|\/(feed|rss|atom)[\w-]*\.xml$|[?&](feed|format)=(rss2?|atom)|feeds\.feedburner\.com\/|\/feeds\/posts\/default)/i;
+function feedLinks(doc, url) {
+  const seen = new Set();
+  return $$('a[href]', doc).map(a => ({ title: txt(a).slice(0, 80), url: absUrl(a.getAttribute('href'), url) }))
+    .filter(f => f.url && FEED_HREF.test(f.url.split('#')[0]) && !/comments|sitemap/i.test(f.url) && !seen.has(f.url) && seen.add(f.url)).slice(0, 6);
+}
+// فاحص الخلاصات: لماذا لم يُفهم ردّ الرابط كخلاصة؟ سبب واضح بدل «خلاصة غير صالحة» (بلا أي طلب إضافي: يقرأ الرد الذي جُلب أصلاً)
+function feedProblem(text, url, p, asked = '') {
+  const t = (text || '').replace(/^\uFEFF/, '').trim();
+  if (!t) return 'الموقع أعاد ردّاً فارغاً بدل الخلاصة';
+  if (/^[{[]/.test(t)) return /jsonfeed\.org/i.test(t.slice(0, 500)) ? 'الخلاصة بصيغة JSON Feed، والقارئ يدعم RSS وAtom فقط' : 'الرابط يعيد بيانات JSON لا خلاصة RSS';
+  if (/^<\?xml|^<rss|^<feed|^<rdf:RDF/i.test(t)) {
+    const x = new DOMParser().parseFromString(t, 'application/xml'), pe = x.querySelector('parsererror');
+    if (pe) { const m = (pe.textContent || '').match(/line(?: number)?\s*:?\s*(\d+)/i); return `الخلاصة معطوبة: ملف XML غير سليم${m ? ` (السطر ${m[1]})` : ''}، غالباً رمز & أو حرف غير مسموح كتبه الموقع فيها`; }
+    const root = x.documentElement.localName;
+    if (!/^(rss|feed|rdf)$/i.test(root)) return `ملف XML ليس خلاصة أخبار (يبدأ بـ <${root}>)${/^(urlset|sitemapindex)$/.test(root) ? '، إنه خريطة الموقع' : ''}`;
+  }
+  if (/cf-browser-verification|challenge-platform|<title>\s*(Just a moment|Attention Required|DDoS-Guard)|captcha/i.test(t.slice(0, 30000))) return 'الموقع يعرض صفحة تحقّق من الروبوتات (حماية) بدل الخلاصة';
+  const doc = (p && p.doc) || new DOMParser().parseFromString(t, 'text/html');
+  const alt = discoverFeeds(doc, url).find(f => f.url !== url && f.url !== asked);
+  const moved = asked && hostOf(asked) && (new URL(url, asked).pathname !== new URL(asked).pathname);
+  return (moved ? 'أعاد الموقع توجيه رابط الخلاصة إلى صفحة ويب' : 'الرابط يعيد صفحة ويب لا خلاصة RSS') + (alt ? ` · الموقع يعلن خلاصة أخرى: ${alt.url}` : ' · ربما نقل الموقع خلاصته أو أوقفها');
+}
+// أحدث تاريخ نشر حقيقي بين الأخبار (لتنبيه «الخلاصة تعمل لكنها لم تتجدد»)
+const newestOf = (arr, est) => { let m = 0; for (const x of arr) if (!(est && x.est) && x.date > m) m = x.date; return m || 0; };
 
 // استخراج العناوين من صفحة لا تملك RSS (صفحة قسم أو رئيسية)
 const SKIP_PATH = /\/(tag|tags|category|categories|author|authors|page|search|login|signin|signup|register|contact|about|privacy|terms|feed|rss|account|subscribe|newsletter|video-?gallery|live)(\/|$|\?)/i;
@@ -1444,18 +1470,19 @@ async function refreshFeed(feedId) {
     const sig = hash(finalUrl + '|' + text);
     const kept = FEED_SIG[feedId] === sig && !FEED_STATUS[feedId].error ? [...ITEMS.values()].filter(i => i.feedId === feedId) : [];
     if (kept.length) {
-      const now = Date.now(); FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false, via };
+      const now = Date.now(); FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false, via, newest: newestOf(kept, true) };
       IDB.put({ feedId, items: kept, fetchedAt: now, sig }); queueDates();
       return refreshRender();
     }
     const p = parseDoc(text, finalUrl);
     let raw;
-    if (feed.type !== 'html' && p.kind === 'html') throw new Error('الرابط لا يعيد خلاصة RSS صالحة');
+    if (feed.type !== 'html' && p.kind === 'html') throw Object.assign(new Error(feedProblem(text, finalUrl, p, feed.url)), { kind: 'parse' });
     if (feed.type === 'html') {
       if (p.kind !== 'html') throw new Error('تغيّر نوع المصدر');
       raw = scrapeLinks(p.doc, finalUrl);
       if (!raw.length) throw new Error('لم يُعثر على عناوين في الصفحة');
     } else raw = p.items;
+    if (!raw.length) throw Object.assign(new Error('الخلاصة سليمة لكنها فارغة: لا تحوي أي خبر الآن'), { kind: 'empty' });
 
     const prevMap = new Map(); for (const it of ITEMS.values()) if (it.feedId === feedId) prevMap.set(it.id, it);
     const now = Date.now(); const fresh = [];
@@ -1478,7 +1505,7 @@ async function refreshFeed(feedId) {
     for (const it of ITEMS.values()) if (it.feedId === feedId) ITEMS.delete(it.id);
     items.forEach(it => { ITEMS.set(it.id, it); if (it.full && !FULLTEXT.has(it.id)) FULLTEXT.set(it.id, it.full); }); ITEMS_VER++;
     FEED_SIG[feedId] = sig; IDB.put({ feedId, items, fetchedAt: now, sig });
-    FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false, via };
+    FEED_STATUS[feedId] = { fetchedAt: now, error: '', loading: false, via, newest: newestOf(raw) };
     if (fresh.length) applyRuleActions(fresh);
     if (TOUCHED && !MANUAL && BOOTED && $('#items').scrollTop > 60 && prevMap.size > fresh.length) fresh.forEach(it => HELD.add(it.id)); // لا حجز في أول تحديث بعد الفتح ولا والقارئ في أعلى القائمة؛ ومصدر جديد بلا أخبار سابقة يدخل مباشرة
     queueDates(); // كل خبر لم يُعرف وقت نشره، من RSS أو من صفحة موقع
@@ -3309,17 +3336,19 @@ function errWhy(s) {
   if (s.cf) t += ` · رفضه Cloudflare (${s.cf}) ثم فشل Google أيضاً`;
   return t;
 }
+const STALE_MS = 7 * 864e5; // خلاصة تُجلب بنجاح لكن أحدث خبر فيها أقدم من أسبوع
 function shRows() {
-  const rank = r => r.err ? 0 : r.pz ? 3 : r.s.via === 'gas' ? 1 : 2;
-  const rows = Object.entries(S.feeds).map(([id, f]) => { const s = FEED_STATUS[id] || {}, pz = isPaused(f); return { id, f, s, pz, err: !pz && !!s.error }; })
+  const rank = r => r.err ? 0 : r.old ? 1 : r.pz ? 4 : r.s.via === 'gas' ? 2 : 3;
+  const rows = Object.entries(S.feeds).map(([id, f]) => { const s = FEED_STATUS[id] || {}, pz = isPaused(f), err = !pz && !!s.error; return { id, f, s, pz, err, old: !pz && !err && s.newest > 0 && Date.now() - s.newest > STALE_MS }; })
     .sort((a, b) => rank(a) - rank(b) || (b.s.fails || 0) - (a.s.fails || 0) || (a.f.title || '').localeCompare(b.f.title || '', 'ar'));
-  const n = { bad: rows.filter(r => r.err).length, gas: rows.filter(r => !r.err && !r.pz && r.s.via === 'gas').length, pz: rows.filter(r => r.pz).length };
-  const head = `<div class="hint" style="margin-bottom:6px">${rows.length - n.bad - n.pz} يعمل${n.gas ? ` (منها ${n.gas} عبر Google)` : ''}${n.bad ? ` · <b class="bad">${n.bad} متوقف</b>` : ''}${n.pz ? ` · ${n.pz} موقوف مؤقتاً` : ''}</div>`;
-  return head + rows.map(({ id, f, s, pz, err }) => {
-    const st = pz ? '<span>موقوف مؤقتاً</span>' : s.loading ? '<span>يُحدَّث الآن…</span>' : err ? '<span class="bad">متوقف</span>' : s.fetchedAt ? '<span class="ok">يعمل</span>' : '<span>لم يُجلب بعد</span>';
+  const n = { bad: rows.filter(r => r.err).length, gas: rows.filter(r => !r.err && !r.pz && r.s.via === 'gas').length, pz: rows.filter(r => r.pz).length, old: rows.filter(r => r.old).length };
+  const head = `<div class="hint" style="margin-bottom:6px">${rows.length - n.bad - n.pz} يعمل${n.gas ? ` (منها ${n.gas} عبر Google)` : ''}${n.old ? ` · <b class="bad">${n.old} لا يتجدد</b>` : ''}${n.bad ? ` · <b class="bad">${n.bad} متوقف</b>` : ''}${n.pz ? ` · ${n.pz} موقوف مؤقتاً` : ''}</div>`;
+  return head + rows.map(({ id, f, s, pz, err, old }) => {
+    const st = pz ? '<span>موقوف مؤقتاً</span>' : s.loading ? '<span>يُحدَّث الآن…</span>' : err ? '<span class="bad">متوقف</span>' : old ? '<span class="bad">يعمل لكنه لا يتجدد</span>' : s.fetchedAt ? '<span class="ok">يعمل</span>' : '<span>لم يُجلب بعد</span>';
     const meta = [s.via && VIA_TXT[s.via], s.fetchedAt ? 'آخر نجاح ' + timeAgo(s.fetchedAt) : err ? 'لم ينجح منذ فتح التطبيق' : '', err && s.fails > 1 ? `فشل ${s.fails} مرات متتالية` : ''].filter(Boolean).join(' · ');
     return `<div class="ms-row">${favImg(favicon(f.siteUrl || f.url))}<div class="rb"><b>${esc(f.title || hostOf(f.url))}</b>${f.title && !f.title.includes(hostOf(f.url)) ? ` <span class="hint" dir="ltr">${esc(hostOf(f.url))}</span>` : ''} · ${st}
-      ${meta ? `<div class="hint">${esc(meta)}</div>` : ''}${err ? `<div class="hint bad">${esc(errWhy(s))}${s.errAt ? ' · ' + timeAgo(s.errAt) : ''}</div>` : ''}</div>
+      ${meta ? `<div class="hint">${esc(meta)}</div>` : ''}${err ? `<div class="hint bad">${esc(errWhy(s))}${s.errAt ? ' · ' + timeAgo(s.errAt) : ''}</div>` : ''}${old ? `<div class="hint bad">أحدث خبر في الخلاصة ${timeAgo(s.newest)}: ربما توقف الموقع عن تحديثها أو نقلها</div>` : ''}</div>
+      ${err || old ? `<button class="ibtn" data-act="sh-find" data-id="${esc(id)}" title="البحث عن خلاصة بديلة لهذا الموقع">${ico('search')}</button>` : ''}
       ${err ? `<button class="ibtn" data-act="refresh-one" data-id="${esc(id)}" title="إعادة المحاولة الآن">${ico('refresh')}</button>` : ''}
       <button class="ibtn" data-act="sh-open" data-id="${esc(id)}" title="عرض أخبار المصدر">${ico('rss')}</button></div>`;
   }).join('');
@@ -3361,54 +3390,98 @@ function closeModal() { const o = $('#ov'); if (o) o.remove(); }
 const folderOptions = sel => `<option value="">— بلا مجلد —</option>` + folderTree().map(([id]) => `<option value="${esc(id)}"${id === sel ? ' selected' : ''}>${esc(folderPath(id))}</option>`).join('');
 
 /* ---------- إضافة مصدر ---------- */
-function openAddFeed(prefill = '') {
-  const ov = modal('إضافة مصدر', `
+// باحث الخلاصات: يُلصق أي رابط (موقع، قسم، مقالة، أو خلاصة) فيكتشف خلاصات RSS/Atom ويعرضها مع أحدث أخبارها.
+// كل الطلبات عند الضغط على «فحص» فقط (نحو 10 طلبات على الأكثر)، لا شيء في الخلفية ولا في الجلب الدوري.
+// replaceId: البحث عن بديل لمصدر معطّل (من لوحة حالة المصادر)، فيُستبدل رابطه بدل إضافة مصدر جديد
+let AF_REP = '';
+function openAddFeed(prefill = '', replaceId = '') {
+  AF_REP = replaceId && S.feeds[replaceId] ? replaceId : '';
+  const rf = AF_REP && S.feeds[AF_REP];
+  const ov = modal(rf ? 'البحث عن خلاصة بديلة' : 'إضافة مصدر', `
+    ${rf ? `<div class="msg err" style="margin-bottom:10px">«${esc(rf.title || hostOf(rf.url))}» متوقف: ${esc(errWhy(FEED_STATUS[AF_REP] || {}) || 'لا يجلب أخباراً')}. اختر خلاصة تعمل ليُستبدل رابطه، وتبقى أخباره ومجلده.</div>` : ''}
     <div class="fld"><label>رابط الموقع أو خلاصة RSS</label>
-      <div class="row"><input class="in ltr" id="af-url" placeholder="https://example.com" value="${esc(prefill)}"><button class="btn pri" style="flex:none" data-act="af-check">فحص</button></div>
-      <div class="hint">ضع رابط الموقع وسنكتشف الخلاصة تلقائياً. إن لم يكن للموقع RSS، يمكن متابعة صفحة القسم مباشرة.</div></div>
+      <div class="row"><input class="in ltr" id="af-url" placeholder="https://example.com" value="${esc(prefill)}"><button class="btn pri" style="flex:none" data-act="af-check">${ico('search')}فحص</button></div>
+      <div class="hint">الصق رابط أي صفحة من الموقع (الرئيسية أو قسم أو حتى مقالة) وسنبحث عن خلاصاته تلقائياً: المعلنة في الصفحة، والظاهرة في روابطها، والمسارات الشائعة. إن لم يكن للموقع RSS، يمكن متابعة صفحة القسم مباشرة.</div></div>
     <div id="af-res"></div>`, '', 'lg');
   $('#af-url', ov).addEventListener('keydown', e => { if (e.key === 'Enter') checkFeedUrl(); });
   if (prefill) checkFeedUrl();
 }
 let AF = null;
+const AF_PATHS = ['/feed', '/rss', '/rss.xml', '/feed.xml', '/atom.xml', '/index.xml', '/feeds/posts/default?alt=rss', '/?feed=rss2'];
+// فحص رابط مرشّح واحد: خلاصة تعمل، أو سبب فشلها
+async function probeFeed(u, title, siteUrl) {
+  try {
+    const r = await fetchText(u), q = parseDoc(r.text, r.finalUrl);
+    if (q.kind !== 'feed') return { url: u, why: feedProblem(r.text, r.finalUrl, q, u) };
+    if (!q.items.length) return { url: u, why: 'خلاصة سليمة لكنها فارغة' };
+    return { type: 'rss', url: r.finalUrl, title: q.title || title, siteUrl: q.siteUrl || siteUrl, items: q.items };
+  } catch (e) { return { url: u, why: errWhy({ error: e.message, code: e.code, kind: e.kind }) }; }
+}
 async function checkFeedUrl() {
   const res = $('#af-res'); let url = $('#af-url').value.trim(); if (!url) return;
   if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
-  res.innerHTML = `<div class="msg ok">جارٍ الفحص…</div>`;
+  const say = m => { res.innerHTML = `<div class="msg ok">${m}</div>`; };
+  say('جارٍ فحص الرابط…');
   try {
-    const { text, finalUrl } = await fetchText(url);
-    const p = parseDoc(text, finalUrl);
-    if (p.kind === 'feed') { AF = { options: [{ type: 'rss', url: finalUrl, title: p.title, siteUrl: p.siteUrl, items: p.items }] }; return showAfOptions(); }
-    const title = txt(p.doc.querySelector('title')).split(/\s[|\-–—]\s/)[0] || hostOf(finalUrl);
-    const opts = [];
-    let disc = discoverFeeds(p.doc, finalUrl);
-    if (!disc.length) { // تجربة المسارات الشائعة
-      const o = new URL(finalUrl).origin;
-      disc = ['/feed', '/rss', '/rss.xml', '/feed.xml', '/feeds/posts/default?alt=rss'].map(x => ({ title: '', url: o + x }));
+    let text, finalUrl, bad = '';
+    try { ({ text, finalUrl } = await fetchText(url)); }
+    catch (e) { // رابط ميت (404 مثلاً): نذكر السبب ونبحث في الصفحة الرئيسية للموقع
+      if (new URL(url).pathname.length < 2 && !new URL(url).search) throw e;
+      bad = errWhy({ error: e.message, code: e.code, kind: e.kind }); say('الرابط لا يعمل، جارٍ البحث في الصفحة الرئيسية للموقع…');
+      ({ text, finalUrl } = await fetchText(new URL(url).origin + '/'));
     }
-    const checks = await Promise.all(disc.slice(0, 6).map(async d => {
-      try { const r = await fetchText(d.url); const q = parseDoc(r.text, r.finalUrl); return q.kind === 'feed' && q.items.length ? { type: 'rss', url: r.finalUrl, title: q.title || d.title, siteUrl: q.siteUrl || finalUrl, items: q.items } : null; } catch { return null; }
-    }));
-    const seen = new Set(); checks.filter(Boolean).forEach(c => { if (!seen.has(c.url)) { seen.add(c.url); opts.push(c); } });
-    const scraped = scrapeLinks(p.doc, finalUrl);
+    let p = parseDoc(text, finalUrl);
+    if (p.kind === 'feed' && p.items.length) { AF = { options: [{ type: 'rss', url: finalUrl, title: p.title, siteUrl: p.siteUrl, items: p.items }] }; return showAfOptions(); }
+    const o = new URL(finalUrl).origin;
+    if (p.kind === 'feed' || /^\s*(<\?xml|<rss|<feed|[{[])|^\s*$/i.test(text)) { // رابط خلاصة لكنه لا يعمل: نذكر السبب ونبحث في الموقع نفسه
+      bad = p.kind === 'feed' ? 'خلاصة سليمة لكنها فارغة' : feedProblem(text, finalUrl, p, url);
+      say('الرابط ليس خلاصة صالحة، جارٍ البحث في الموقع…');
+      try { const r = await fetchText(o + '/'); finalUrl = r.finalUrl; p = parseDoc(r.text, finalUrl); } catch { p = { kind: 'none' }; }
+    }
+    const title = p.doc ? (txt(p.doc.querySelector('title')).split(/\s[|\-–—]\s/)[0] || hostOf(finalUrl)) : hostOf(finalUrl);
+    let disc = p.doc ? [...discoverFeeds(p.doc, finalUrl), ...feedLinks(p.doc, finalUrl)] : [];
+    if (!disc.length && p.doc && new URL(finalUrl).pathname.length > 1) { // صفحة داخلية بلا خلاصة: الصفحة الرئيسية غالباً تعلنها
+      say('لا خلاصة في هذه الصفحة، جارٍ البحث في الصفحة الرئيسية…');
+      try { const r = await fetchText(o + '/'), h = parseDoc(r.text, r.finalUrl); if (h.doc) disc = [...discoverFeeds(h.doc, r.finalUrl), ...feedLinks(h.doc, r.finalUrl)]; } catch {}
+    }
+    const declared = disc.length > 0;
+    if (!declared) disc = AF_PATHS.map(x => ({ title: '', url: o + x })); // تجربة المسارات الشائعة
+    const uniq = []; disc.forEach(d => { if (d.url !== url && !uniq.some(u => u.url === d.url)) uniq.push(d); });
+    say(`جارٍ فحص ${Math.min(uniq.length, 8)} رابط خلاصة محتمل…`);
+    const checks = await Promise.all(uniq.slice(0, 8).map(d => probeFeed(d.url, d.title, finalUrl)));
+    const opts = [], seen = new Set();
+    checks.filter(c => c.type).forEach(c => { if (!seen.has(c.url)) { seen.add(c.url); opts.push(c); } });
+    const scraped = p.doc ? scrapeLinks(p.doc, finalUrl) : [];
     if (scraped.length) opts.push({ type: 'html', url: finalUrl, title, siteUrl: finalUrl, items: scraped });
-    if (!opts.length) throw new Error('لم نجد خلاصة RSS ولا عناوين أخبار في هذه الصفحة. جرّب رابط قسم الأخبار مباشرة.');
-    AF = { options: opts }; showAfOptions();
-  } catch (e) { res.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+    // الخلاصات المعلنة التي لا تعمل تُعرض بسببها (لا المسارات المخمّنة، فغيابها طبيعي)
+    const broken = [...(bad ? [{ url, why: bad }] : []), ...(declared ? checks.filter(c => !c.type) : [])];
+    if (!opts.length) {
+      const why = broken.length ? `<ul class="pv" style="margin:6px 0 0;padding-inline-start:18px">${broken.map(b => `<li><span class="ltr">${esc(b.url)}</span>: ${esc(b.why)}</li>`).join('')}</ul>` : '';
+      res.innerHTML = `<div class="msg err">لم نجد خلاصة RSS تعمل ولا عناوين أخبار في هذه الصفحة. جرّب رابط قسم الأخبار مباشرة.${why}</div>`; return;
+    }
+    AF = { options: opts, broken }; showAfOptions();
+  } catch (e) { res.innerHTML = `<div class="msg err">${esc(errWhy({ error: e.message, code: e.code, kind: e.kind }))}</div>`; }
 }
 function showAfOptions() {
   const res = $('#af-res'); const exists = new Set(Object.values(S.feeds).map(f => f.url));
   res.innerHTML = AF.options.map((o, i) => `<label class="opt"><input type="radio" name="af-o" value="${i}" ${i === 0 ? 'checked' : ''}>
       <div style="flex:1;min-width:0"><b>${o.type === 'rss' ? ico('rss') : ico('globe')} ${esc(o.title || hostOf(o.url))}</b>
-      <small>${o.type === 'rss' ? 'خلاصة RSS' : 'متابعة الصفحة بلا RSS (استخراج العناوين)'} · ${o.items.length} عنصر${exists.has(o.url) ? ' · <b style="color:var(--danger)">مضاف مسبقاً</b>' : ''}</small><small class="ltr">${esc(o.url)}</small>
-      <ul class="pv" style="margin:6px 0 0;padding-inline-start:18px">${o.items.slice(0, 4).map(x => `<li>${esc(x.title)}</li>`).join('')}</ul></div></label>`).join('') + `
+      <small>${o.type === 'rss' ? 'خلاصة RSS' : 'متابعة الصفحة بلا RSS (استخراج العناوين)'} · ${o.items.length} عنصر${newestOf(o.items) ? ' · أحدث خبر ' + timeAgo(newestOf(o.items)) : ''}${exists.has(o.url) ? ' · <b style="color:var(--danger)">مضاف مسبقاً</b>' : ''}</small><small class="ltr">${esc(o.url)}</small>
+      <ul class="pv" style="margin:6px 0 0;padding-inline-start:18px">${o.items.slice(0, 4).map(x => `<li>${esc(x.title)}</li>`).join('')}</ul></div></label>`).join('')
+    + (AF.broken && AF.broken.length ? `<div class="hint" style="margin-top:8px">خلاصات وجدناها لكنها لا تعمل:<ul style="margin:4px 0 0;padding-inline-start:18px">${AF.broken.map(b => `<li><span class="ltr">${esc(b.url)}</span>: <span class="bad">${esc(b.why)}</span></li>`).join('')}</ul></div>` : '')
+    + (AF_REP ? `<div style="margin-top:14px"><button class="btn pri" data-act="af-save">${ico('refresh')}استبدال رابط «${esc((S.feeds[AF_REP] || {}).title || '')}» بالخلاصة المختارة</button></div>` : `
     <div class="row" style="margin-top:12px"><div class="fld" style="margin:0"><label>الاسم</label><input class="in" id="af-name" value="${esc(AF.options[0].title || hostOf(AF.options[0].url))}"></div>
     <div class="fld" style="margin:0"><label>المجلد</label><select class="in" id="af-folder">${folderOptions(VIEW.type === 'folder' ? VIEW.id : '')}<option value="__new">+ مجلد جديد…</option></select></div></div>
-    <div style="margin-top:14px"><button class="btn pri" data-act="af-save">${ico('plus')}متابعة المصدر</button></div>`;
-  $$('input[name="af-o"]', res).forEach(r => r.addEventListener('change', () => { const o = AF.options[r.value]; $('#af-name').value = o.title || hostOf(o.url); }));
+    <div style="margin-top:14px"><button class="btn pri" data-act="af-save">${ico('plus')}متابعة المصدر</button></div>`);
+  $$('input[name="af-o"]', res).forEach(r => r.addEventListener('change', () => { const o = AF.options[r.value], n = $('#af-name'); if (n) n.value = o.title || hostOf(o.url); }));
 }
 function saveNewFeed() {
   const o = AF.options[Number(($('input[name="af-o"]:checked') || {}).value || 0)];
+  if (AF_REP && S.feeds[AF_REP]) { // استبدال رابط مصدر معطّل: الاسم والمجلد والأخبار السابقة تبقى
+    const id = AF_REP; if (Object.entries(S.feeds).some(([k, f]) => k !== id && f.url === o.url)) return toast('هذه الخلاصة مضافة مسبقاً كمصدر آخر');
+    Store.update({ [`feeds/${id}/url`]: o.url, [`feeds/${id}/type`]: o.type, [`feeds/${id}/siteUrl`]: o.siteUrl || S.feeds[id].siteUrl || '' });
+    delete FEED_SIG[id]; FEED_STATUS[id] = { loading: true }; AF_REP = ''; closeModal(); toast('استُبدل رابط المصدر'); refreshFeed(id); return;
+  }
   if (Object.values(S.feeds).some(f => f.url === o.url)) return toast('هذا المصدر مضاف مسبقاً');
   let folder = $('#af-folder').value;
   const upd = {};
@@ -4132,6 +4205,7 @@ document.addEventListener('click', async e => {
       case 'show-new': showNew(); break;
       case 'refresh-one': refreshFeed(id); shFill(); break;
       case 'sh-open': closeModal(); setView({ type: 'feed', id }); break;
+      case 'sh-find': if (S.feeds[id]) openAddFeed(S.feeds[id].url, id); break; // من رابط الخلاصة نفسه: إن صار صفحة تعلن خلاصة جديدة تُلتقط، وإن مات يُبحث في الموقع
       case 'add-feed': openAddFeed(); break;
       case 'quick-add': quickAdd(t.dataset.url, t.dataset.title); break;
       case 'af-check': checkFeedUrl(); break;
