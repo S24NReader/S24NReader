@@ -3790,32 +3790,99 @@ function saveSettings() {
   closeModal(); setupTimer(); renderAll(); hideBannerIfOk(); toast('حُفظت الإعدادات');
   if (w && w.value.trim()) refreshAll();
 }
+// فاحص OPML (على طريقة «Check and repair an OPML export»): الاستيراد يمرّ بمراجعة قبل الإضافة.
+// يصلح الملف المعطوب إن أمكن، ويكشف المكرر والمضاف مسبقاً والروابط غير الصالحة، وفحص الروابط عند الطلب فقط (طلب لكل مصدر)
+let OP = null;
+function opmlParse(text) {
+  const P = t => new DOMParser().parseFromString(t, 'application/xml');
+  let x = P(text), fixed = [];
+  if (x.querySelector('parsererror')) { // إصلاحات شائعة: & غير مهرّب، أحرف تحكم، نص قبل رأس XML
+    const t2 = text.replace(/^\uFEFF/, '').replace(/^[^<]+/, '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);)/gi, '&amp;');
+    x = P(t2); if (x.querySelector('parsererror')) return null;
+    fixed.push('كان الملف معطوباً (رمز & غير مهرّب أو أحرف غير مسموحة) وأُصلح تلقائياً');
+  }
+  const body = x.querySelector('body'); if (!body) return null;
+  const list = [];
+  const walk = (el, path) => {
+    for (const o of el.children) {
+      if (o.tagName.toLowerCase() !== 'outline') continue;
+      const raw = (o.getAttribute('xmlUrl') || o.getAttribute('xmlurl') || '').trim(), title = (o.getAttribute('title') || o.getAttribute('text') || '').trim();
+      if (raw || o.getAttribute('type') === 'rss') list.push({ raw, url: raw, title, siteUrl: o.getAttribute('htmlUrl') || '', type: o.getAttribute('s24type') === 'html' ? 'html' : 'rss', path });
+      else walk(o, [...path, title || 'مجلد']);
+    }
+  };
+  walk(body, []);
+  const existing = new Set(Object.values(S.feeds).map(f => f.url)), seen = new Map();
+  list.forEach((e, i) => {
+    e.i = i; e.on = true;
+    let u = e.raw.replace(/^feed:\/\//i, 'https://').replace(/^feed:/i, '');
+    if (u && !/^[a-z]+:/i.test(u)) u = 'https://' + u.replace(/^\/\//, '');
+    if (!e.raw) { e.bad = 'بلا رابط خلاصة'; e.on = false; return; }
+    if (!absUrl(u)) { e.bad = 'رابط غير صالح'; e.on = false; return; }
+    if (u !== e.raw) e.note = 'صُحّح الرابط';
+    e.url = absUrl(u); if (!e.title) e.title = hostOf(e.url);
+    if (existing.has(e.url)) { e.skip = 'مضاف عندك مسبقاً'; e.on = false; return; }
+    if (seen.has(e.url)) { e.skip = 'مكرر في الملف'; e.on = false; return; }
+    seen.set(e.url, i);
+  });
+  return { list, fixed };
+}
 async function importOpml(file) {
   if (!file) return;
-  const x = new DOMParser().parseFromString(await file.text(), 'application/xml');
-  const body = x.querySelector('parsererror') ? null : x.querySelector('body');
-  if (!body) return toast('ملف OPML غير صالح');
+  const r = opmlParse(await file.text());
+  if (!r) return toast('ملف OPML غير صالح ولا يمكن إصلاحه');
+  if (!r.list.length) return toast('لا مصادر في الملف');
+  OP = r; opmlReview();
+}
+function opmlRows() {
+  const L = OP.list, n = k => L.filter(k).length;
+  const sum = [`${L.length} مصدر في الملف`, `${n(e => !e.bad && !e.skip)} جديد`, n(e => e.skip === 'مضاف عندك مسبقاً') && `${n(e => e.skip === 'مضاف عندك مسبقاً')} مضاف مسبقاً`, n(e => e.skip === 'مكرر في الملف') && `<b class="bad">${n(e => e.skip === 'مكرر في الملف')} مكرر</b>`, n(e => e.bad) && `<b class="bad">${n(e => e.bad)} معطوب</b>`, n(e => e.dead) && `<b class="bad">${n(e => e.dead)} لا يعمل</b>`].filter(Boolean).join(' · ');
+  return `${OP.fixed.map(f => `<div class="msg ok" style="margin-bottom:6px">${esc(f)}</div>`).join('')}<div class="hint" style="margin-bottom:6px">${sum}</div>`
+    + L.map(e => { const st = e.bad || e.skip || (e.chk === 1 ? '…' : e.dead ? 'لا يعمل: ' + e.dead : e.ok ? `يعمل · ${e.ok} عنصر` : '');
+      return `<label class="ms-row" style="cursor:pointer"><input type="checkbox" data-op="${e.i}"${e.on ? ' checked' : ''}${e.bad || e.skip ? ' disabled' : ''}><div class="rb"><b>${esc(e.title || '—')}</b>${e.path.length ? ` <span class="hint">${esc(e.path.join(' / '))}</span>` : ''}
+        <div class="hint ltr" style="word-break:break-all">${esc(e.url || e.raw || '')}</div>${st || e.note ? `<div class="hint${e.bad || e.dead || e.skip === 'مكرر في الملف' ? ' bad' : ''}">${esc([st, e.note].filter(Boolean).join(' · '))}</div>` : ''}</div></label>`; }).join('');
+}
+function opmlReview() {
+  const ov = modal('فحص ملف OPML قبل الاستيراد', `<p class="hint" style="margin:0 0 10px">اختر ما يُستورد. المكرر والمضاف مسبقاً والمعطوب مستبعد تلقائياً. «فحص الروابط» يجلب كل خلاصة مرة واحدة (طلب لكل مصدر) ويلغي تحديد ما لا يعمل.</p><div id="op-l" style="max-height:56vh;overflow:auto">${opmlRows()}</div>`,
+    `<button class="btn pri" data-act="op-import">${ico('plus')}استيراد المحدد</button><button class="btn" data-act="op-check">${ico('search')}فحص الروابط</button><button class="btn" data-act="op-dl">${ico('doc')}تنزيل ملف مُصلَح</button><button class="btn" data-act="close-modal">إلغاء</button>`, 'lg');
+  ov.addEventListener('change', e => { const c = e.target.closest('[data-op]'); if (c) OP.list[c.dataset.op].on = c.checked; });
+}
+const opFill = () => { const l = $('#op-l'); if (l) { const y = l.scrollTop; l.innerHTML = opmlRows(); l.scrollTop = y; } };
+async function opmlCheck() {
+  const q = OP.list.filter(e => !e.bad && !e.skip && !e.chk); if (!q.length) return toast('لا روابط جديدة للفحص');
+  if (q.length > 30 && !confirm(`سيُفحص ${q.length} رابطاً (طلب واحد لكل رابط). متابعة؟`)) return;
+  q.forEach(e => e.chk = 1); opFill();
+  let i = 0; const one = async () => { while (i < q.length) { const e = q[i++];
+    try { const r = await fetchText(e.url, { feed: e.type !== 'html' }), p = parseDoc(r.text, r.finalUrl);
+      if (e.type === 'html') { if (p.kind === 'html' && scrapeLinks(p.doc, r.finalUrl).length) e.ok = scrapeLinks(p.doc, r.finalUrl).length; else e.dead = 'لم يُعثر على عناوين'; }
+      else if (p.kind === 'feed' && p.items.length) { e.ok = p.items.length; if (!e.path.length && !e.title) e.title = p.title; }
+      else e.dead = p.kind === 'feed' ? 'خلاصة فارغة' : feedProblem(r.text, r.finalUrl, p, e.url);
+    } catch (x) { e.dead = errWhy({ error: x.message, code: x.code, kind: x.kind, cf: x.cf }); }
+    e.chk = 2; if (e.dead) e.on = false; opFill(); } };
+  await Promise.all([one(), one(), one(), one()]);
+  toast(`انتهى الفحص: ${q.filter(e => e.ok).length} يعمل، ${q.filter(e => e.dead).length} لا يعمل`);
+}
+function opmlImport() {
+  const sel = OP.list.filter(e => e.on && !e.bad && !e.skip); if (!sel.length) return toast('لم تحدد أي مصدر');
   const upd = {}, existing = new Set(Object.values(S.feeds).map(f => f.url)), byName = {}, K = (p, n) => p + '\u0001' + n;
   Object.entries(S.folders || {}).forEach(([id, f]) => byName[K(parentOf(id), f.name)] = id);
   let n = 0, seq = Date.now();
   const getFolder = (name, parent) => { const k = K(parent, name); if (byName[k]) return byName[k]; const id = byName[k] = uid(); upd['folders/' + id] = { name, order: seq++, parent }; return id; };
   // المستوى الأول مجلد رئيسي، والثاني فرعي، وما هو أعمق يُضم إلى أقرب مجلد فرعي
-  const walk = (el, folder, depth) => {
-    for (const o of el.children) {
-      if (o.tagName.toLowerCase() !== 'outline') continue;
-      const url = (o.getAttribute('xmlUrl') || '').trim();
-      if (url) {
-        if (existing.has(url)) continue; existing.add(url);
-        upd['feeds/' + uid()] = { title: o.getAttribute('title') || o.getAttribute('text') || hostOf(url), url, siteUrl: o.getAttribute('htmlUrl') || '', type: o.getAttribute('s24type') === 'html' ? 'html' : 'rss', folder, order: seq++, addedAt: Date.now() }; n++;
-      } else {
-        const name = (o.getAttribute('title') || o.getAttribute('text') || 'مجلد').trim();
-        walk(o, depth === 0 ? getFolder(name, '') : depth === 1 ? getFolder(name, folder) : folder, depth + 1);
-      }
-    }
-  };
-  walk(body, '', 0);
-  if (!n) return toast('لا مصادر جديدة في الملف');
-  Store.update(upd); closeModal(); toast(`استُورد ${n} مصدر`); renderAll(); refreshAll();
+  for (const e of sel) {
+    if (existing.has(e.url)) continue; existing.add(e.url);
+    let folder = ''; if (e.path[0]) folder = getFolder(e.path[0], ''); if (e.path[1]) folder = getFolder(e.path[1], folder);
+    upd['feeds/' + uid()] = { title: e.title || hostOf(e.url), url: e.url, siteUrl: e.siteUrl, type: e.type, folder, order: seq++, addedAt: Date.now() }; n++;
+  }
+  if (!n) return toast('لا مصادر جديدة');
+  OP = null; Store.update(upd); closeModal(); toast(`استُورد ${n} مصدر`); renderAll(); refreshAll();
+}
+function opmlDownload() { // الملف بعد الإصلاح: المحدد فقط، بلا مكرر ولا معطوب، بروابط مصحّحة وبنية المجلدات نفسها
+  const ex = v => esc(v || ''), tree = new Map(), sel = OP.list.filter(e => (e.on || e.skip === 'مضاف عندك مسبقاً') && !e.bad && e.skip !== 'مكرر في الملف' && !e.dead);
+  sel.forEach(e => { const k = e.path.join('\u0001'); if (!tree.has(k)) tree.set(k, []); tree.get(k).push(e); });
+  const row = (e, ind) => `${' '.repeat(ind)}<outline type="rss" text="${ex(e.title)}" title="${ex(e.title)}" xmlUrl="${ex(e.url)}" htmlUrl="${ex(e.siteUrl)}"${e.type === 'html' ? ' s24type="html"' : ''}/>`;
+  const out = []; for (const [k, es] of tree) { if (!k) { out.push(...es.map(e => row(e, 4))); continue; } const name = k.split('\u0001').join(' / '); out.push(`    <outline text="${ex(name)}" title="${ex(name)}">\n${es.map(e => row(e, 6)).join('\n')}\n    </outline>`); }
+  download('opml-repaired.opml', `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head><title>OPML (${ex(CONFIG.APP_NAME)})</title></head>\n  <body>\n${out.join('\n')}\n  </body>\n</opml>\n`, 'text/x-opml');
 }
 // استعادة النسخة الاحتياطية الكاملة (JSON): تُضاف إلى البيانات الحالية ولا يُحذف شيء
 async function importBackup(file) {
@@ -4354,6 +4421,9 @@ document.addEventListener('click', async e => {
       case 'rule-del': if (confirm('حذف القاعدة؟')) { const rid = $('#ov').dataset.id; Store.write('rules/' + rid, null); if (VIEW.type === 'rule' && VIEW.id === rid) { closeModal(); setView({ type: 'all' }); } else { openRules(); scheduleRender(); } } break;
       case 'opml-import': $('#opml-file').click(); break;
       case 'opml-export': exportOpml(t); break;
+      case 'op-import': opmlImport(); break;
+      case 'op-check': opmlCheck(); break;
+      case 'op-dl': opmlDownload(); break;
       case 'json-import': $('#json-file').click(); break;
       case 'json-export': download('s24nreader-backup.json', JSON.stringify({ ...S, states: undefined }, null, 2), 'application/json'); break;
       case 'clear-cache': if (confirm('مسح المقالات المخزّنة مؤقتاً؟ (لن تُحذف مصادرك أو المحفوظات)')) { IDB.clear(); ITEMS.clear(); ITEMS_VER++; closeModal(); renderAll(); refreshAll(); } break;
