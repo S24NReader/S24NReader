@@ -3357,7 +3357,50 @@ function shFill() { const b = $('#sh-l'); if (b) b.innerHTML = shRows(); }
 function srcHealth() {
   const last = lsGet('s24r_last_refresh', 0);
   modal('حالة المصادر', `<p class="hint" style="margin:0 0 10px">من نتائج الجلب في هذا الجهاز${last ? '، آخر تحديث كامل ' + timeAgo(last) : ''}. لا تضيف أي طلب على الخادم.</p><div id="sh-l" style="max-height:62vh;overflow:auto">${shRows()}</div>`,
+    `<button class="btn" data-act="fs-all">${ico('sliders')}إحصاءات المصادر</button><button class="btn" data-act="close-modal">إغلاق</button>`);
+}
+// إحصاءات المصادر (على طريقة Feed analytics): تُحسب من الأخبار المحفوظة على هذا الجهاز فقط (حتى MAX_ITEMS_PER_FEED لكل مصدر)، بلا أي طلب
+const itTime = it => it.est ? it.firstSeen : it.date; // وقت النشر الحقيقي، أو أول ظهور إن لم يُعرف
+function feedStats(id) {
+  const now = Date.now(), its = [...ITEMS.values()].filter(i => i.feedId === id), ts = its.map(itTime).filter(t => t > 0 && t <= now + 36e5).sort((a, b) => b - a);
+  const d1 = ts.filter(t => now - t < 864e5).length, d7 = ts.filter(t => now - t < 7 * 864e5).length;
+  const span = ts.length > 1 ? Math.max((ts[0] - ts[ts.length - 1]) / 864e5, 1) : 0;
+  const perDay = d7 && now - ts[ts.length - 1] >= 7 * 864e5 ? d7 / 7 : span ? ts.length / span : ts.length; // لا نقسم على أسبوع إن كان المحفوظ أقصر منه
+  const hours = Array(24).fill(0); ts.forEach(t => hours[new Date(t).getHours()]++);
+  const days = Array(7).fill(0); ts.forEach(t => { const k = Math.floor((now - t) / 864e5); if (k < 7) days[k]++; });
+  const read = its.filter(i => isRead(i.id)).length, img = its.filter(i => i.image).length;
+  return { n: its.length, d1, d7, perDay, newest: ts[0] || 0, oldest: ts[ts.length - 1] || 0, hours, days, read, img, est: its.filter(i => i.est).length };
+}
+const fmtRate = x => x >= 10 ? Math.round(x) : x >= 1 ? x.toFixed(1).replace(/\.0$/, '') : x > 0 ? 'أقل من 1' : '0';
+const pct = (a, b) => b ? Math.round(a * 100 / b) + '%' : '—';
+let FS_SORT = 'rate';
+function fsRows() {
+  const rows = Object.entries(S.feeds).map(([id, f]) => ({ id, f, x: feedStats(id) }));
+  const by = { rate: (a, b) => b.x.perDay - a.x.perDay, new: (a, b) => b.x.newest - a.x.newest, read: (a, b) => (b.x.read / (b.x.n || 1)) - (a.x.read / (a.x.n || 1)), name: (a, b) => (a.f.title || '').localeCompare(b.f.title || '', 'ar') }[FS_SORT];
+  rows.sort(by);
+  const tot = rows.reduce((t, r) => t + r.x.d1, 0), quiet = rows.filter(r => r.x.n && Date.now() - r.x.newest > 7 * 864e5).length;
+  const sb = (k, l) => `<button class="ms-p${FS_SORT === k ? ' on' : ''}" data-act="fs-sort" data-v="${k}">${l}</button>`;
+  return `<div class="hint" style="margin-bottom:6px">${rows.length} مصدر · ${tot} خبر في آخر 24 ساعة${quiet ? ` · <b class="bad">${quiet} بلا جديد منذ أسبوع</b>` : ''}</div>
+    <div class="ms-r" style="margin-bottom:6px">ترتيب: ${sb('rate', 'الأنشط')}${sb('new', 'الأحدث')}${sb('read', 'الأكثر قراءة')}${sb('name', 'الاسم')}</div>`
+    + rows.map(({ id, f, x }) => `<div class="ms-row" data-act="fs-one" data-id="${esc(id)}" style="cursor:pointer">${favImg(favicon(f.siteUrl || f.url))}<div class="rb"><b>${esc(f.title || hostOf(f.url))}</b>
+      <div class="hint">${x.n ? `${fmtRate(x.perDay)} خبر يومياً · ${x.d1} اليوم · آخر خبر ${timeAgo(x.newest)} · قرأتَ ${pct(x.read, x.n)}` : 'لا أخبار محفوظة بعد'}</div></div></div>`).join('');
+}
+function feedStatsAll() {
+  modal('إحصاءات المصادر', `<p class="hint" style="margin:0 0 10px">من الأخبار المحفوظة على هذا الجهاز (حتى ${CONFIG.MAX_ITEMS_PER_FEED} خبر لكل مصدر). لا تضيف أي طلب على الخادم. اضغط مصدراً لتفاصيله.</p><div id="fs-l" style="max-height:62vh;overflow:auto">${fsRows()}</div>`,
     `<button class="btn" data-act="close-modal">إغلاق</button>`);
+}
+const bars = (arr, labels, cur, dir = 'ltr') => { const m = Math.max(...arr, 1); return `<div style="display:flex;align-items:flex-end;gap:2px;height:70px;direction:${dir}">${arr.map((v, i) => `<div title="${esc(labels[i])}: ${v}" style="flex:1;height:${Math.max(v / m * 100, v ? 4 : 1)}%;background:${i === cur ? 'var(--danger)' : 'var(--ac)'};opacity:${v ? 1 : .25};border-radius:2px 2px 0 0"></div>`).join('')}</div>`; };
+function feedStatsOne(id) {
+  const f = S.feeds[id]; if (!f) return; const x = feedStats(id), s = FEED_STATUS[id] || {};
+  const hl = [...Array(24).keys()].map(h => `الساعة ${h}`), dl = ['اليوم', 'أمس', 'قبل يومين', 'قبل 3 أيام', 'قبل 4 أيام', 'قبل 5 أيام', 'قبل 6 أيام'];
+  const pk = x.hours.indexOf(Math.max(...x.hours)), peak = x.n >= 10 && x.hours[pk] >= 1.5 * x.n / 24 ? pk : -1; // ساعة ذروة فقط إن برزت فعلاً
+  const card = (v, l) => `<div style="flex:1;min-width:90px;border:1px solid var(--line);border-radius:10px;padding:8px;text-align:center"><b style="font-size:18px">${v}</b><div class="hint">${l}</div></div>`;
+  modal('إحصاءات: ' + esc(f.title || hostOf(f.url)), !x.n ? '<p class="hint">لا أخبار محفوظة لهذا المصدر بعد.</p>' : `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">${card(fmtRate(x.perDay), 'خبر يومياً')}${card(x.d1, 'آخر 24 ساعة')}${card(x.d7, 'آخر 7 أيام')}${card(timeAgo(x.newest), 'آخر خبر')}${card(pct(x.read, x.n), 'نسبة ما قرأته')}${card(pct(x.img, x.n), 'أخبار بصورة')}</div>
+    <div class="fld"><label>الأيام السبعة الأخيرة (اليوم على اليمين)</label>${bars(x.days, dl, -1, 'rtl')}</div>
+    <div class="fld"><label>ساعات النشر بتوقيت جهازك${peak >= 0 ? ` · الأنشط: ${peak}:00–${peak + 1}:00` : ''}</label>${bars(x.hours, hl, peak)}<div class="hint" style="display:flex;justify-content:space-between;direction:ltr"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div></div>
+    <p class="hint">${x.n} خبر محفوظ، من ${new Date(x.oldest).toLocaleDateString('ar')} إلى اليوم${x.est ? ` · ${x.est} منها بلا تاريخ نشر فاعتُمد وقت ظهورها` : ''}${s.via ? ' · يُجلب ' + VIA_TXT[s.via] : ''}.</p>`,
+    `<button class="btn" data-act="fs-all">${ico('back')}كل المصادر</button><button class="btn" data-act="sh-open" data-id="${esc(id)}">${ico('rss')}أخبار المصدر</button><button class="btn" data-act="close-modal">إغلاق</button>`);
 }
 // إذا أعاد الزر المستخدمَ إلى وضع جهازه نفسه، يرجع الإعداد إلى «تلقائي» فلا يضيع بضغطة
 function toggleTheme() { const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; Store.write('settings/theme', next === (mq.matches ? 'dark' : 'light') ? 'auto' : next); applyTheme(); renderSide(); }
@@ -3541,7 +3584,7 @@ function popMenu(anchor, items) {
 }
 async function feedMenu(anchor, id) {
   const f = S.feeds[id]; if (!f) return; const pz = isPaused(f);
-  const k = await popMenu(anchor, [{ k: 'edit', icon: 'pen', label: 'تعديل' }, { k: 'refresh', icon: 'refresh', label: pz ? 'جلب مرة واحدة' : 'تحديث الآن' }, pz ? { k: 'resume', icon: 'play', label: 'استئناف الجلب' } : { k: 'pause', icon: 'pause', label: 'إيقاف مؤقت…' }, { k: 'read', icon: 'checks', label: 'تعليم الكل كمقروء' }, { k: 'rule', icon: 'filter', label: 'قاعدة لهذا المصدر' }, { k: 'site', icon: 'ext', label: 'فتح الموقع' }, '-', { k: 'del', icon: 'trash', label: 'إلغاء المتابعة', danger: true }]);
+  const k = await popMenu(anchor, [{ k: 'edit', icon: 'pen', label: 'تعديل' }, { k: 'refresh', icon: 'refresh', label: pz ? 'جلب مرة واحدة' : 'تحديث الآن' }, pz ? { k: 'resume', icon: 'play', label: 'استئناف الجلب' } : { k: 'pause', icon: 'pause', label: 'إيقاف مؤقت…' }, { k: 'read', icon: 'checks', label: 'تعليم الكل كمقروء' }, { k: 'rule', icon: 'filter', label: 'قاعدة لهذا المصدر' }, { k: 'stats', icon: 'sliders', label: 'إحصاءات المصدر' }, { k: 'site', icon: 'ext', label: 'فتح الموقع' }, '-', { k: 'del', icon: 'trash', label: 'إلغاء المتابعة', danger: true }]);
   if (k === 'edit') editFeed(id);
   if (k === 'resume') { setPause(id, null); toast('استُؤنف جلب المصدر'); refreshFeed(id); }
   if (k === 'pause') {
@@ -3552,6 +3595,7 @@ async function feedMenu(anchor, id) {
   if (k === 'read') { const prev = VIEW; VIEW = { type: 'feed', id }; markAllRead(); VIEW = prev; }
   if (k === 'rule') editRule(null, { scope: 'feed:' + id });
   if (k === 'site') window.open(f.siteUrl || f.url, '_blank', 'noopener');
+  if (k === 'stats') feedStatsOne(id);
   if (k === 'del' && confirm(`إلغاء متابعة «${f.title}»؟`)) deleteFeed(id);
 }
 function deleteFeed(id) {
@@ -3732,7 +3776,7 @@ function openSettings() {
       <div style="font-size:13px;color:var(--tx3);margin-top:10px">OPML ينقل المصادر والمجلدات فقط. النسخة الاحتياطية الكاملة تحفظ أيضاً الفلاتر والوسوم والمحفوظات والمسودات والإعدادات، ولا يقرؤها إلا S24NReader.</div></div>
     ${CONFIG.WORKER_URL ? '' : `<div class="box"><h5>خادم الجلب</h5><div class="fld" style="margin:0"><input class="in ltr" id="se-worker" value="${esc(workerUrl())}" placeholder="https://s24-reader-proxy.xxx.workers.dev"><div class="hint">رابط Cloudflare Worker (انظر دليل التشغيل). يُحفظ في هذا المتصفح فقط؛ للنشر ضعه في CONFIG.WORKER_URL.</div></div></div>`}
     <div class="box"><h5>الحساب</h5><div style="font-size:13px;color:var(--tx2)">${USER ? `مسجّل باسم <b>${esc(USER.email || USER.displayName)}</b> — بياناتك تتزامن بين أجهزتك.` : 'وضع محلي: البيانات محفوظة في هذا المتصفح فقط.'}</div>
-      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${IS_ADMIN ? `<button class="btn sm pri" data-act="access-admin">${ico('user')}إدارة الوصول</button><button class="btn sm" data-act="quota">${ico('alert')}الحصص اليومية</button><button class="btn sm" data-act="sites-admin">${ico('flame')}مواقع «الأكثر قراءة»</button>` : ''}<button class="btn sm" data-act="src-health">${ico('rss')}حالة المصادر</button>${USER ? `<button class="btn sm" data-act="logout">تسجيل الخروج</button>` : ''}<button class="btn sm danger" data-act="clear-cache">مسح المقالات المخزّنة</button></div></div>`,
+      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">${IS_ADMIN ? `<button class="btn sm pri" data-act="access-admin">${ico('user')}إدارة الوصول</button><button class="btn sm" data-act="quota">${ico('alert')}الحصص اليومية</button><button class="btn sm" data-act="sites-admin">${ico('flame')}مواقع «الأكثر قراءة»</button>` : ''}<button class="btn sm" data-act="src-health">${ico('rss')}حالة المصادر</button><button class="btn sm" data-act="fs-all">${ico('sliders')}إحصاءات المصادر</button>${USER ? `<button class="btn sm" data-act="logout">تسجيل الخروج</button>` : ''}<button class="btn sm danger" data-act="clear-cache">مسح المقالات المخزّنة</button></div></div>`,
     `<button class="btn pri" data-act="se-save">حفظ</button><button class="btn" data-act="close-modal">إغلاق</button>`, 'lg');
   $('#se-theme').value = setting('theme'); $('#se-ref').value = String(setting('refreshMin'));
   $('#se-sort').value = setting('sort'); $('#se-auto').value = setting('autoRead') ? '1' : '0'; $('#se-start').value = setting('start');
@@ -4231,6 +4275,9 @@ document.addEventListener('click', async e => {
       case 'toggle-panel': togglePanel(); break;
       case 'me-menu': meMenu(t); break;
       case 'feed-errors': case 'src-health': srcHealth(); break;
+      case 'fs-all': feedStatsAll(); break;
+      case 'fs-one': feedStatsOne(id); break;
+      case 'fs-sort': FS_SORT = t.dataset.v; { const l = $('#fs-l'); if (l) l.innerHTML = fsRows(); } break;
       case 'tag-new': { const n = prompt('اسم الوسم الجديد'); const tid = n && createTag(n); if (tid) setView({ type: 'tag', id: tid }); break; }
       case 'it-read': KEEP_VIS.add(id); toggleFlag(id, 'r'); break;
       case 'it-later': toggleFlag(id, 'l'); break;
