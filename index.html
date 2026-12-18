@@ -247,6 +247,7 @@ body.feed-dragging .nav-i:hover{background:none}
 .mdl-h h3{margin:0;font-size:17px;flex:1}
 .mdl-b{padding:16px 18px;overflow:auto}
 .mdl-f{display:flex;gap:8px;justify-content:flex-start;padding:12px 18px;border-top:1px solid var(--line)}
+.hlp .mdl-b{line-height:1.8}.hlp h4{margin:14px 0 4px;font-size:15px}.hlp h4:first-child{margin-top:0}.hlp p{margin:4px 0}.hlp ul,.hlp ol{margin:4px 0;padding-inline-start:22px}.hlp li{margin:3px 0}
 .fld{margin-bottom:14px}
 .fld label{display:block;font-size:13px;color:var(--tx2);margin-bottom:5px;font-weight:500}
 .fld .hint{font-size:12px;color:var(--tx3);margin-top:4px}
@@ -3357,7 +3358,7 @@ function shFill() { const b = $('#sh-l'); if (b) b.innerHTML = shRows(); }
 function srcHealth() {
   const last = lsGet('s24r_last_refresh', 0);
   modal('حالة المصادر', `<p class="hint" style="margin:0 0 10px">من نتائج الجلب في هذا الجهاز${last ? '، آخر تحديث كامل ' + timeAgo(last) : ''}. لا تضيف أي طلب على الخادم.</p><div id="sh-l" style="max-height:62vh;overflow:auto">${shRows()}</div>`,
-    `<button class="btn" data-act="fs-all">${ico('sliders')}إحصاءات المصادر</button><button class="btn" data-act="close-modal">إغلاق</button>`);
+    `<button class="btn" data-act="fs-all">${ico('sliders')}إحصاءات المصادر</button><button class="btn" data-act="close-modal">إغلاق</button>`, '', 'health');
 }
 // إحصاءات المصادر (على طريقة Feed analytics): تُحسب من الأخبار المحفوظة على هذا الجهاز فقط (حتى MAX_ITEMS_PER_FEED لكل مصدر)، بلا أي طلب
 const itTime = it => it.est ? it.firstSeen : it.date; // وقت النشر الحقيقي، أو أول ظهور إن لم يُعرف
@@ -3387,7 +3388,7 @@ function fsRows() {
 }
 function feedStatsAll() {
   modal('إحصاءات المصادر', `<p class="hint" style="margin:0 0 10px">من الأخبار المحفوظة على هذا الجهاز (حتى ${CONFIG.MAX_ITEMS_PER_FEED} خبر لكل مصدر). لا تضيف أي طلب على الخادم. اضغط مصدراً لتفاصيله.</p><div id="fs-l" style="max-height:62vh;overflow:auto">${fsRows()}</div>`,
-    `<button class="btn" data-act="close-modal">إغلاق</button>`);
+    `<button class="btn" data-act="close-modal">إغلاق</button>`, '', 'stats');
 }
 const bars = (arr, labels, cur, dir = 'ltr') => { const m = Math.max(...arr, 1); return `<div style="display:flex;align-items:flex-end;gap:2px;height:70px;direction:${dir}">${arr.map((v, i) => `<div title="${esc(labels[i])}: ${v}" style="flex:1;height:${Math.max(v / m * 100, v ? 4 : 1)}%;background:${i === cur ? 'var(--danger)' : 'var(--ac)'};opacity:${v ? 1 : .25};border-radius:2px 2px 0 0"></div>`).join('')}</div>`; };
 function feedStatsOne(id) {
@@ -3400,7 +3401,7 @@ function feedStatsOne(id) {
     <div class="fld"><label>الأيام السبعة الأخيرة (اليوم على اليمين)</label>${bars(x.days, dl, -1, 'rtl')}</div>
     <div class="fld"><label>ساعات النشر بتوقيت جهازك${peak >= 0 ? ` · الأنشط: ${peak}:00–${peak + 1}:00` : ''}</label>${bars(x.hours, hl, peak)}<div class="hint" style="display:flex;justify-content:space-between;direction:ltr"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div></div>
     <p class="hint">${x.n} خبر محفوظ، من ${new Date(x.oldest).toLocaleDateString('ar')} إلى اليوم${x.est ? ` · ${x.est} منها بلا تاريخ نشر فاعتُمد وقت ظهورها` : ''}${s.via ? ' · يُجلب ' + VIA_TXT[s.via] : ''}.</p>`,
-    `<button class="btn" data-act="fs-all">${ico('back')}كل المصادر</button><button class="btn" data-act="sh-open" data-id="${esc(id)}">${ico('rss')}أخبار المصدر</button><button class="btn" data-act="close-modal">إغلاق</button>`);
+    `<button class="btn" data-act="fs-all">${ico('back')}كل المصادر</button><button class="btn" data-act="sh-open" data-id="${esc(id)}">${ico('rss')}أخبار المصدر</button><button class="btn" data-act="close-modal">إغلاق</button>`, '', 'stats');
 }
 // إذا أعاد الزر المستخدمَ إلى وضع جهازه نفسه، يرجع الإعداد إلى «تلقائي» فلا يضيع بضغطة
 function toggleTheme() { const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; Store.write('settings/theme', next === (mq.matches ? 'dark' : 'light') ? 'auto' : next); applyTheme(); renderSide(); }
@@ -3420,16 +3421,89 @@ function railGo(k) {
 /* =========================================================
    النوافذ
    ========================================================= */
-function modal(title, body, foot = '', cls = '') {
+function modal(title, body, foot = '', cls = '', help = '') {
   closeModal();
   const ov = document.createElement('div'); ov.className = 'ov'; ov.id = 'ov';
-  ov.innerHTML = `<div class="mdl ${cls}" role="dialog" aria-modal="true"><div class="mdl-h"><h3>${title}</h3><button class="ibtn" data-act="close-modal">${ico('x')}</button></div><div class="mdl-b">${body}</div>${foot ? `<div class="mdl-f">${foot}</div>` : ''}</div>`;
+  ov.innerHTML = `<div class="mdl ${cls}" role="dialog" aria-modal="true"><div class="mdl-h"><h3>${title}</h3>${help && HELP[help] ? `<button class="ibtn" data-act="help" data-k="${help}" title="طريقة العمل في هذه النافذة" aria-label="طريقة العمل في هذه النافذة">${ico('info')}</button>` : ''}<button class="ibtn" data-act="close-modal">${ico('x')}</button></div><div class="mdl-b">${body}</div>${foot ? `<div class="mdl-f">${foot}</div>` : ''}</div>`;
   ov.addEventListener('mousedown', e => { if (e.target === ov) closeModal(); });
   document.body.appendChild(ov);
   const f = ov.querySelector('input:not([type=hidden]):not([type=radio]):not([type=checkbox]),select,textarea'); if (f) setTimeout(() => f.focus(), 30);
   return ov;
 }
-function closeModal() { const o = $('#ov'); if (o) o.remove(); }
+function closeModal() { closeHelp(); const o = $('#ov'); if (o) o.remove(); }
+/* ---------- دليل «طريقة العمل» لكل نافذة (زر ⓘ في رأسها)، على طريقة أدلة اللوحة المركزية ----------
+   عند تعديل أداة: حدّث دليلها هنا وتاريخ updated */
+const HELP = {
+  add: { title: 'طريقة العمل: إضافة مصدر (باحث الخلاصات)', updated: '18 ديسمبر 2026', html: `
+    <h4>ما هو؟</h4><p>تلصق رابط أي صفحة من موقع، فيبحث القارئ عن خلاصات RSS فيه ويعرضها عليك لتختار منها. لا تحتاج أن تعرف رابط الخلاصة بنفسك.</p>
+    <h4>الخطوات</h4><ol>
+      <li>الصق رابط الموقع: الرئيسية، أو قسم، أو حتى مقالة منه. تستطيع كتابته بلا <span class="ltr">https://</span>.</li>
+      <li>اضغط <b>فحص</b> أو Enter، وانتظر ثوانيَ. يبحث القارئ بالترتيب: في الخلاصات التي تعلنها الصفحة، ثم في روابط RSS الظاهرة فيها (أسفل الصفحة غالباً)، ثم في الصفحة الرئيسية، ثم في المسارات الشائعة مثل <span class="ltr">/feed</span> و<span class="ltr">/rss</span>.</li>
+      <li>يظهر لكل خلاصة: عدد أخبارها، ووقت أحدث خبر فيها، وأول أربعة عناوين. اختر واحدة.</li>
+      <li>عدّل الاسم إن شئت، واختر المجلد، ثم اضغط <b>متابعة المصدر</b>.</li></ol>
+    <h4>إن لم توجد خلاصة</h4><ul>
+      <li>يظهر خيار <b>متابعة الصفحة بلا RSS</b>: يستخرج القارئ العناوين من الصفحة نفسها. الأفضل أن تلصق رابط قسم الأخبار لا الرئيسية.</li>
+      <li>تحت «خلاصات وجدناها لكنها لا تعمل» ترى كل خلاصة معطّلة وسبب عطلها.</li>
+      <li>إن قال لك «الموقع يحجب الجلب»: افتح الموقع بنفسك، وابحث عن أيقونة RSS، والصق رابطها هنا مباشرة.</li></ul>
+    <h4>الحصص</h4><p>لا يجلب شيئاً إلا عند ضغطك «فحص»، نحو 10 طلبات على الأكثر في كل فحص.</p>` },
+  replace: { title: 'طريقة العمل: البحث عن خلاصة بديلة وإعدادات المصدر', updated: '18 ديسمبر 2026', html: `
+    <h4>متى تظهر؟</h4><p>عند ضغط 🔍 بجانب مصدر متوقف أو لا يتجدد في نافذة «حالة المصادر». في أعلاها يظهر سبب المشكلة بالأحمر.</p>
+    <h4>استبدال الرابط (الأكثر استعمالاً)</h4><ol>
+      <li>تبدأ النافذة بالبحث تلقائياً من رابط المصدر الحالي. إن نقل الموقع خلاصته، تظهر الخلاصة الجديدة غالباً.</li>
+      <li>إن لم تظهر، الصق رابط الصفحة الرئيسية للموقع واضغط <b>فحص</b>.</li>
+      <li>اختر خلاصة تعمل، ثم اضغط <b>استبدال رابط «…» بالخلاصة المختارة</b>.</li></ol>
+    <p>يبقى اسم المصدر ومجلده وأخباره السابقة وقواعده كما هي. يتغير الرابط فقط.</p>
+    <h4>الإعدادات (صف الأزرار تحت السبب)</h4><ul>
+      <li><b>تعديل الاسم والرابط يدوياً:</b> إن كنت تعرف الرابط الصحيح فاكتبه بنفسك.</li>
+      <li><b>إعادة المحاولة الآن:</b> لعطل مؤقت (الموقع معطّل أو بطيء). تظهر النتيجة في رسالة أسفل الشاشة.</li>
+      <li><b>إيقاف مؤقت / استئناف:</b> يتوقف جلب المصدر وتبقى أخباره. استأنفه متى شئت.</li>
+      <li><b>فتح الموقع:</b> لتتأكد بنفسك هل الموقع يعمل، أو لتبحث فيه عن أيقونة RSS.</li>
+      <li><b>حذف المصدر:</b> يلغي متابعته ويحذف أخباره من جهازك، بعد تأكيد منك.</li></ul>` },
+  health: { title: 'طريقة العمل: حالة المصادر (فاحص الخلاصات)', updated: '18 ديسمبر 2026', html: `
+    <h4>ما هي؟</h4><p>قائمة بكل مصادرك وحالة كل واحد منها، مع سبب واضح لكل مشكلة. المصادر التي فيها مشكلة تظهر أولاً.</p>
+    <h4>من أين أفتحها؟</h4><ul><li>الإعدادات ← زر <b>حالة المصادر</b>.</li><li>لوحة البداية (البيت) ← مربع «حالة المصادر» ← <b>التفاصيل والأسباب</b>.</li><li>الشريط الأحمر «مصدر لا يُحدَّث — اضغط للتفاصيل» فوق قائمة المصادر.</li></ul>
+    <h4>معنى الحالات</h4><ul>
+      <li><b>يعمل:</b> جُلب بنجاح. تحته الطريق (النسخة المشتركة، أو خادم الجلب، أو Google للمواقع التي تحجب Cloudflare).</li>
+      <li><b>متوقف:</b> فشل الجلب، وتحته السبب، مثل: الرابط لم يعد موجوداً (404)، أو الموقع يرفض الجلب (403)، أو الخلاصة معطوبة مع رقم السطر، أو الرابط صار صفحة ويب (وقد يذكر الخلاصة الجديدة)، أو صفحة حماية من الروبوتات، أو خلاصة فارغة.</li>
+      <li><b>يعمل لكنه لا يتجدد:</b> يُجلب بنجاح، لكن أحدث خبر فيه أقدم من أسبوع. ربما توقف الموقع عن تحديث الخلاصة أو نقلها.</li>
+      <li><b>موقوف مؤقتاً:</b> أوقفته أنت.</li></ul>
+    <h4>الأزرار بجانب كل مصدر</h4><ul>
+      <li>🔍 <b>بحث عن بديل وإعدادات:</b> لمصدر متوقف أو لا يتجدد. فيها استبدال الرابط والتعديل والإيقاف والحذف.</li>
+      <li>↻ <b>إعادة المحاولة:</b> يجلب المصدر الآن مرة واحدة.</li>
+      <li><b>أيقونة RSS:</b> تعرض أخبار المصدر.</li></ul>
+    <h4>الحصص</h4><p>اللوحة نفسها لا تضيف أي طلب، فهي تعرض نتائج الجلب الذي حدث على جهازك. وما تراه هو حال هذا الجهاز منذ فتحت التطبيق.</p>` },
+  stats: { title: 'طريقة العمل: إحصاءات المصادر', updated: '18 ديسمبر 2026', html: `
+    <h4>ما هي؟</h4><p>أرقام عن نشاط كل مصدر، تساعدك على أن تقرر أي مصدر يستحق البقاء وأيها نائم أو مزعج.</p>
+    <h4>من أين أفتحها؟</h4><ul><li>الإعدادات ← <b>إحصاءات المصادر</b> (كل المصادر).</li><li>أسفل نافذة «حالة المصادر».</li><li>قائمة أي مصدر (⋯) ← <b>إحصاءات المصدر</b> (مصدر واحد).</li></ul>
+    <h4>قائمة كل المصادر</h4><ul>
+      <li>لكل مصدر: عدد الأخبار يومياً، وأخبار اليوم، ووقت آخر خبر، ونسبة ما قرأته منه.</li>
+      <li>رتّبها بأزرار: <b>الأنشط</b>، <b>الأحدث</b>، <b>الأكثر قراءة</b>، <b>الاسم</b>.</li>
+      <li>في الأعلى: مجموع أخبار آخر 24 ساعة، وعدد المصادر التي لا جديد فيها منذ أسبوع.</li>
+      <li>اضغط أي مصدر لتفاصيله.</li></ul>
+    <h4>تفاصيل مصدر واحد</h4><ul>
+      <li>بطاقات: خبر يومياً، آخر 24 ساعة، آخر 7 أيام، آخر خبر، نسبة ما قرأته، نسبة الأخبار التي معها صورة.</li>
+      <li><b>الأيام السبعة الأخيرة:</b> عمود لكل يوم، واليوم على اليمين.</li>
+      <li><b>ساعات النشر:</b> بتوقيت جهازك. العمود الأحمر هو ساعة الذروة، ويظهر فقط إن برزت فعلاً.</li></ul>
+    <h4>حدود الأرقام</h4><p>تُحسب من الأخبار المحفوظة على هذا الجهاز فقط، حتى ${CONFIG.MAX_ITEMS_PER_FEED} خبر لكل مصدر، فهي تقريبية للمصادر الغزيرة جداً. والخبر الذي لا يُعرف وقت نشره يُحسب بوقت ظهوره عندك. لا تضيف أي طلب على الخادم.</p>` },
+  opml: { title: 'طريقة العمل: فاحص ملف OPML', updated: '18 ديسمبر 2026', html: `
+    <h4>ما هو؟</h4><p>OPML ملف يحمل قائمة مصادر، تصدّره القارئات الأخرى (مثل Inoreader وFeedly) أو القارئ نفسه. صار الاستيراد يمرّ بمراجعة قبل الإضافة، فلا يدخل مصادرك شيء معطوب أو مكرر.</p>
+    <h4>الخطوات</h4><ol>
+      <li>الإعدادات ← <b>استيراد OPML</b> ← اختر الملف.</li>
+      <li>إن كان الملف معطوباً يصلحه القارئ تلقائياً ويخبرك بذلك في شريط أخضر.</li>
+      <li>راجع القائمة. لكل مصدر اسمه ومجلده ورابطه وملاحظته. المستبعد تلقائياً: <b>مكرر في الملف</b>، و<b>مضاف عندك مسبقاً</b>، و<b>بلا رابط</b>، و<b>رابط غير صالح</b>. الروابط التي تبدأ بـ <span class="ltr">feed://</span> أو بلا <span class="ltr">https</span> تُصحَّح.</li>
+      <li>اختيارياً: اضغط <b>فحص الروابط</b>. يجرّب كل خلاصة جديدة مرة واحدة، فيكتب «يعمل · عدد الأخبار» أو سبب العطل، ويلغي تحديد ما لا يعمل.</li>
+      <li>اضغط <b>استيراد المحدد</b>. تُنشأ المجلدات كما في الملف: المستوى الأول مجلد، والثاني مجلد فرعي.</li></ol>
+    <h4>تنزيل ملف مُصلَح</h4><p>ينزّل نسخة نظيفة من الملف بلا مكرر ولا معطوب، وبروابط مصحّحة. تنفع لاستعمالها في قارئ آخر.</p>
+    <h4>الحصص</h4><p>المراجعة لا تجلب شيئاً. «فحص الروابط» وحده يجلب، بطلب واحد لكل مصدر جديد، ويسألك أولاً إن زاد العدد على 30.</p>` },
+};
+function openHelp(k) {
+  const g = HELP[k]; if (!g) return; closeHelp();
+  const ov = document.createElement('div'); ov.className = 'ov'; ov.id = 'hov'; ov.style.zIndex = 60;
+  ov.innerHTML = `<div class="mdl lg hlp" role="dialog" aria-modal="true"><div class="mdl-h"><h3>${g.title}</h3><button class="ibtn" data-act="help-close">${ico('x')}</button></div><div class="mdl-b">${g.html}</div><div class="mdl-f hint">آخر تحديث لهذا الدليل: ${g.updated}</div></div>`;
+  ov.addEventListener('mousedown', e => { if (e.target === ov) closeHelp(); });
+  document.body.appendChild(ov);
+}
+function closeHelp() { const o = $('#hov'); if (o) o.remove(); }
 const folderOptions = sel => `<option value="">— بلا مجلد —</option>` + folderTree().map(([id]) => `<option value="${esc(id)}"${id === sel ? ' selected' : ''}>${esc(folderPath(id))}</option>`).join('');
 
 /* ---------- إضافة مصدر ---------- */
@@ -3445,7 +3519,7 @@ function openAddFeed(prefill = '', replaceId = '') {
     <div class="fld"><label>رابط الموقع أو خلاصة RSS</label>
       <div class="row"><input class="in ltr" id="af-url" placeholder="https://example.com" value="${esc(prefill)}"><button class="btn pri" style="flex:none" data-act="af-check">${ico('search')}فحص</button></div>
       <div class="hint">الصق رابط أي صفحة من الموقع (الرئيسية أو قسم أو حتى مقالة) وسنبحث عن خلاصاته تلقائياً: المعلنة في الصفحة، والظاهرة في روابطها، والمسارات الشائعة. إن لم يكن للموقع RSS، يمكن متابعة صفحة القسم مباشرة.</div></div>
-    <div id="af-res"></div>`, '', 'lg');
+    <div id="af-res"></div>`, '', 'lg', rf ? 'replace' : 'add');
   $('#af-url', ov).addEventListener('keydown', e => { if (e.key === 'Enter') checkFeedUrl(); });
   if (prefill) checkFeedUrl();
 }
@@ -3844,7 +3918,7 @@ function opmlRows() {
 }
 function opmlReview() {
   const ov = modal('فحص ملف OPML قبل الاستيراد', `<p class="hint" style="margin:0 0 10px">اختر ما يُستورد. المكرر والمضاف مسبقاً والمعطوب مستبعد تلقائياً. «فحص الروابط» يجلب كل خلاصة مرة واحدة (طلب لكل مصدر) ويلغي تحديد ما لا يعمل.</p><div id="op-l" style="max-height:56vh;overflow:auto">${opmlRows()}</div>`,
-    `<button class="btn pri" data-act="op-import">${ico('plus')}استيراد المحدد</button><button class="btn" data-act="op-check">${ico('search')}فحص الروابط</button><button class="btn" data-act="op-dl">${ico('doc')}تنزيل ملف مُصلَح</button><button class="btn" data-act="close-modal">إلغاء</button>`, 'lg');
+    `<button class="btn pri" data-act="op-import">${ico('plus')}استيراد المحدد</button><button class="btn" data-act="op-check">${ico('search')}فحص الروابط</button><button class="btn" data-act="op-dl">${ico('doc')}تنزيل ملف مُصلَح</button><button class="btn" data-act="close-modal">إلغاء</button>`, 'lg', 'opml');
   ov.addEventListener('change', e => { const c = e.target.closest('[data-op]'); if (c) OP.list[c.dataset.op].on = c.checked; });
 }
 const opFill = () => { const l = $('#op-l'); if (l) { const y = l.scrollTop; l.innerHTML = opmlRows(); l.scrollTop = y; } };
@@ -4374,6 +4448,8 @@ document.addEventListener('click', async e => {
       case 'ls-save': latestSrcSave(); break;
       case 'se-save': saveSettings(); break;
       case 'close-modal': closeModal(); break;
+      case 'help': openHelp(t.dataset.k); break;
+      case 'help-close': closeHelp(); break;
       case 'new-folder': newFolder(); break;
       case 'fo-save': saveFolder(); break;
       case 'feed-menu': feedMenu(t, id); break;
@@ -4466,7 +4542,8 @@ document.addEventListener('change', e => {
 document.addEventListener('input', e => { if (e.target.id === 'd-title' || e.target.id === 'd-body') { const s = $('#d-saved'); if (s) s.textContent = 'جارٍ الحفظ…'; const wc = $('#d-wc'); if (wc && e.target.id === 'd-body') wc.textContent = e.target.value.trim().split(/\s+/).filter(Boolean).length + ' كلمة'; saveDraft(); } });
 $('#q').addEventListener('input', debounce(e => { QUERY = e.target.value.trim(); renderList(); }, 200));
 document.addEventListener('keydown', e => {
-  if (e.target.matches('input,textarea,select') || e.ctrlKey || e.metaKey || e.altKey) { if (e.key === 'Escape') { e.target.blur(); closeModal(); } return; }
+  if (e.target.matches('input,textarea,select') || e.ctrlKey || e.metaKey || e.altKey) { if (e.key === 'Escape') { e.target.blur(); if ($('#hov')) closeHelp(); else closeModal(); } return; }
+  if ($('#hov')) { if (e.key === 'Escape') closeHelp(); return; }
   if ($('#ov')) { if (e.key === 'Escape') closeModal(); return; }
   const it = SEL && VIEW.type !== 'drafts' && getItem(SEL);
   switch (e.key) {
