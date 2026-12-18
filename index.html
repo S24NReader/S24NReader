@@ -3415,7 +3415,7 @@ async function probeFeed(u, title, siteUrl) {
     if (q.kind !== 'feed') return { url: u, why: feedProblem(r.text, r.finalUrl, q, u) };
     if (!q.items.length) return { url: u, why: 'خلاصة سليمة لكنها فارغة' };
     return { type: 'rss', url: r.finalUrl, title: q.title || title, siteUrl: q.siteUrl || siteUrl, items: q.items };
-  } catch (e) { return { url: u, why: errWhy({ error: e.message, code: e.code, kind: e.kind }) }; }
+  } catch (e) { return { url: u, why: errWhy({ error: e.message, code: e.code, kind: e.kind, cf: e.cf }) }; }
 }
 async function checkFeedUrl() {
   const res = $('#af-res'); let url = $('#af-url').value.trim(); if (!url) return;
@@ -3425,15 +3425,16 @@ async function checkFeedUrl() {
   try {
     let text, finalUrl, bad = '';
     try { ({ text, finalUrl } = await fetchText(url)); }
-    catch (e) { // رابط ميت (404 مثلاً): نذكر السبب ونبحث في الصفحة الرئيسية للموقع
-      if (new URL(url).pathname.length < 2 && !new URL(url).search) throw e;
-      bad = errWhy({ error: e.message, code: e.code, kind: e.kind }); say('الرابط لا يعمل، جارٍ البحث في الصفحة الرئيسية للموقع…');
-      ({ text, finalUrl } = await fetchText(new URL(url).origin + '/'));
+    catch (e) { // رابط ميت (404) أو موقع يحجب صفحته: نذكر السبب ونبحث في الرئيسية، فإن حُجبت أيضاً نجرّب مسارات الخلاصات الشائعة (كثير من المواقع تحجب الصفحات لا الخلاصات)
+      bad = errWhy({ error: e.message, code: e.code, kind: e.kind, cf: e.cf });
+      const home = new URL(url).origin + '/';
+      if (url !== home && new URL(url).pathname.length > 1) { say('الرابط لا يعمل، جارٍ البحث في الصفحة الرئيسية للموقع…'); try { ({ text, finalUrl } = await fetchText(home)); } catch {} }
+      if (text == null) { text = ''; finalUrl = home; }
     }
-    let p = parseDoc(text, finalUrl);
+    let p = text ? parseDoc(text, finalUrl) : { kind: 'none' };
     if (p.kind === 'feed' && p.items.length) { AF = { options: [{ type: 'rss', url: finalUrl, title: p.title, siteUrl: p.siteUrl, items: p.items }] }; return showAfOptions(); }
     const o = new URL(finalUrl).origin;
-    if (p.kind === 'feed' || /^\s*(<\?xml|<rss|<feed|[{[])|^\s*$/i.test(text)) { // رابط خلاصة لكنه لا يعمل: نذكر السبب ونبحث في الموقع نفسه
+    if (p.kind === 'feed' || (p.kind !== 'none' && /^\s*(<\?xml|<rss|<feed|[{[])|^\s*$/i.test(text))) { // رابط خلاصة لكنه لا يعمل: نذكر السبب ونبحث في الموقع نفسه
       bad = p.kind === 'feed' ? 'خلاصة سليمة لكنها فارغة' : feedProblem(text, finalUrl, p, url);
       say('الرابط ليس خلاصة صالحة، جارٍ البحث في الموقع…');
       try { const r = await fetchText(o + '/'); finalUrl = r.finalUrl; p = parseDoc(r.text, finalUrl); } catch { p = { kind: 'none' }; }
@@ -3457,10 +3458,10 @@ async function checkFeedUrl() {
     const broken = [...(bad ? [{ url, why: bad }] : []), ...(declared ? checks.filter(c => !c.type) : [])];
     if (!opts.length) {
       const why = broken.length ? `<ul class="pv" style="margin:6px 0 0;padding-inline-start:18px">${broken.map(b => `<li><span class="ltr">${esc(b.url)}</span>: ${esc(b.why)}</li>`).join('')}</ul>` : '';
-      res.innerHTML = `<div class="msg err">لم نجد خلاصة RSS تعمل ولا عناوين أخبار في هذه الصفحة. جرّب رابط قسم الأخبار مباشرة.${why}</div>`; return;
+      res.innerHTML = `<div class="msg err">${p.kind === 'none' ? 'الموقع يحجب الجلب، وجرّبنا مسارات الخلاصات الشائعة فيه فلم تعمل. إن وجدت رابط RSS في الموقع نفسه (غالباً في أسفل الصفحة) فالصقه هنا مباشرة.' : 'لم نجد خلاصة RSS تعمل ولا عناوين أخبار في هذه الصفحة. جرّب رابط قسم الأخبار مباشرة.'}${why}</div>`; return;
     }
     AF = { options: opts, broken }; showAfOptions();
-  } catch (e) { res.innerHTML = `<div class="msg err">${esc(errWhy({ error: e.message, code: e.code, kind: e.kind }))}</div>`; }
+  } catch (e) { res.innerHTML = `<div class="msg err">${esc(errWhy({ error: e.message, code: e.code, kind: e.kind, cf: e.cf }))}</div>`; }
 }
 function showAfOptions() {
   const res = $('#af-res'); const exists = new Set(Object.values(S.feeds).map(f => f.url));
