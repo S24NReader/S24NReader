@@ -3398,13 +3398,21 @@ function openAddFeed(prefill = '', replaceId = '') {
   AF_REP = replaceId && S.feeds[replaceId] ? replaceId : '';
   const rf = AF_REP && S.feeds[AF_REP];
   const ov = modal(rf ? 'البحث عن خلاصة بديلة' : 'إضافة مصدر', `
-    ${rf ? `<div class="msg err" style="margin-bottom:10px">«${esc(rf.title || hostOf(rf.url))}» متوقف: ${esc(errWhy(FEED_STATUS[AF_REP] || {}) || 'لا يجلب أخباراً')}. اختر خلاصة تعمل ليُستبدل رابطه، وتبقى أخباره ومجلده.</div>` : ''}
+    ${rf ? afRepHead(AF_REP) : ''}
     <div class="fld"><label>رابط الموقع أو خلاصة RSS</label>
       <div class="row"><input class="in ltr" id="af-url" placeholder="https://example.com" value="${esc(prefill)}"><button class="btn pri" style="flex:none" data-act="af-check">${ico('search')}فحص</button></div>
       <div class="hint">الصق رابط أي صفحة من الموقع (الرئيسية أو قسم أو حتى مقالة) وسنبحث عن خلاصاته تلقائياً: المعلنة في الصفحة، والظاهرة في روابطها، والمسارات الشائعة. إن لم يكن للموقع RSS، يمكن متابعة صفحة القسم مباشرة.</div></div>
     <div id="af-res"></div>`, '', 'lg');
   $('#af-url', ov).addEventListener('keydown', e => { if (e.key === 'Enter') checkFeedUrl(); });
   if (prefill) checkFeedUrl();
+}
+// رأس نافذة البديل: حالة المصدر وسببها، وإعداداته كلها في مكان واحد (تعديل الرابط يدوياً، إعادة المحاولة، إيقاف، حذف)
+function afRepHead(id) {
+  const f = S.feeds[id], s = FEED_STATUS[id] || {}, pz = isPaused(f);
+  const why = s.error ? 'متوقف: ' + errWhy(s) : s.newest ? `لا يتجدد: أحدث خبر فيه ${timeAgo(s.newest)}` : 'لا يجلب أخباراً';
+  const b = (act, icon, label, danger) => `<button class="btn sm${danger ? ' danger' : ''}" data-act="${act}" data-id="${esc(id)}">${ico(icon)}${label}</button>`;
+  return `<div class="msg err" style="margin-bottom:8px">«${esc(f.title || hostOf(f.url))}» ${esc(why)}. اختر خلاصة تعمل ليُستبدل رابطه وتبقى أخباره ومجلده، أو استعمل الإعدادات أدناه.</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">${b('af-edit', 'pen', 'تعديل الاسم والرابط يدوياً')}${b('af-retry', 'refresh', 'إعادة المحاولة الآن')}${pz ? b('af-resume', 'play', 'استئناف الجلب') : b('af-pause', 'pause', 'إيقاف مؤقت')}${b('af-site', 'ext', 'فتح الموقع')}${b('af-del', 'trash', 'حذف المصدر', 1)}</div>`;
 }
 let AF = null;
 const AF_PATHS = ['/feed', '/rss', '/rss.xml', '/feed.xml', '/atom.xml', '/index.xml', '/feeds/posts/default?alt=rss', '/?feed=rss2'];
@@ -3467,7 +3475,7 @@ function showAfOptions() {
   const res = $('#af-res'); const exists = new Set(Object.values(S.feeds).map(f => f.url));
   res.innerHTML = AF.options.map((o, i) => `<label class="opt"><input type="radio" name="af-o" value="${i}" ${i === 0 ? 'checked' : ''}>
       <div style="flex:1;min-width:0"><b>${o.type === 'rss' ? ico('rss') : ico('globe')} ${esc(o.title || hostOf(o.url))}</b>
-      <small>${o.type === 'rss' ? 'خلاصة RSS' : 'متابعة الصفحة بلا RSS (استخراج العناوين)'} · ${o.items.length} عنصر${newestOf(o.items) ? ' · أحدث خبر ' + timeAgo(newestOf(o.items)) : ''}${exists.has(o.url) ? ' · <b style="color:var(--danger)">مضاف مسبقاً</b>' : ''}</small><small class="ltr">${esc(o.url)}</small>
+      <small>${o.type === 'rss' ? 'خلاصة RSS' : 'متابعة الصفحة بلا RSS (استخراج العناوين)'} · ${o.items.length} عنصر${newestOf(o.items) ? ' · أحدث خبر ' + timeAgo(newestOf(o.items)) : ''}${AF_REP && S.feeds[AF_REP] && S.feeds[AF_REP].url === o.url ? ' · <b>الرابط الحالي للمصدر</b>' : exists.has(o.url) ? ' · <b style="color:var(--danger)">مضاف مسبقاً</b>' : ''}</small><small class="ltr">${esc(o.url)}</small>
       <ul class="pv" style="margin:6px 0 0;padding-inline-start:18px">${o.items.slice(0, 4).map(x => `<li>${esc(x.title)}</li>`).join('')}</ul></div></label>`).join('')
     + (AF.broken && AF.broken.length ? `<div class="hint" style="margin-top:8px">خلاصات وجدناها لكنها لا تعمل:<ul style="margin:4px 0 0;padding-inline-start:18px">${AF.broken.map(b => `<li><span class="ltr">${esc(b.url)}</span>: <span class="bad">${esc(b.why)}</span></li>`).join('')}</ul></div>` : '')
     + (AF_REP ? `<div style="margin-top:14px"><button class="btn pri" data-act="af-save">${ico('refresh')}استبدال رابط «${esc((S.feeds[AF_REP] || {}).title || '')}» بالخلاصة المختارة</button></div>` : `
@@ -4206,6 +4214,12 @@ document.addEventListener('click', async e => {
       case 'show-new': showNew(); break;
       case 'refresh-one': refreshFeed(id); shFill(); break;
       case 'sh-open': closeModal(); setView({ type: 'feed', id }); break;
+      case 'af-edit': editFeed(id); break;
+      case 'af-retry': closeModal(); refreshFeed(id).then(() => { const e = (FEED_STATUS[id] || {}).error; toast(e ? 'ما زال متوقفاً: ' + errWhy(FEED_STATUS[id]) : 'عاد المصدر يعمل'); }); break;
+      case 'af-pause': setPause(id, 0); closeModal(); toast('أُوقف المصدر مؤقتاً — أخباره السابقة باقية'); break;
+      case 'af-resume': setPause(id, null); closeModal(); toast('استُؤنف جلب المصدر'); refreshFeed(id); break;
+      case 'af-site': { const f = S.feeds[id]; if (f) window.open(f.siteUrl || f.url, '_blank', 'noopener'); break; }
+      case 'af-del': { const f = S.feeds[id]; if (f && confirm(`حذف «${f.title}» وإلغاء متابعته؟`)) { closeModal(); deleteFeed(id); toast('حُذف المصدر'); } break; }
       case 'sh-find': if (S.feeds[id]) openAddFeed(S.feeds[id].url, id); break; // من رابط الخلاصة نفسه: إن صار صفحة تعلن خلاصة جديدة تُلتقط، وإن مات يُبحث في الموقع
       case 'add-feed': openAddFeed(); break;
       case 'quick-add': quickAdd(t.dataset.url, t.dataset.title); break;
