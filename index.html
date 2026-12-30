@@ -911,6 +911,7 @@ const setting = k => (S.settings && S.settings[k] != null) ? S.settings[k] : DEF
 
 /* ---------- التخزين: محلي أو Firebase ---------- */
 function setPath(obj, path, val) {
+  _arOk = false;
   const parts = path.split('/'); let o = obj;
   for (let i = 0; i < parts.length - 1; i++) { if (!o[parts[i]] || typeof o[parts[i]] !== 'object') o[parts[i]] = {}; o = o[parts[i]]; }
   const last = parts[parts.length - 1];
@@ -928,7 +929,7 @@ const Store = {
         const r = this.db.ref(`users/${USER.uid}/${k}`); refs.push(r);
         r.on('value', s => {
           if (!live) { got[k] = s.val(); return ok(); }
-          S[k] = s.val() || (k === 'settings' ? { ...DEFAULT_SETTINGS } : {});
+          _arOk = false; S[k] = s.val() || (k === 'settings' ? { ...DEFAULT_SETTINGS } : {});
           if (k === 'feeds') { /* مصدر أُضيف من جهاز آخر */ Object.keys(S.feeds).forEach(id => { if (!FEED_STATUS[id] && !isPaused(S.feeds[id])) refreshFeed(id); }); }
           scheduleRender(k); saveSnap();
         }, no);
@@ -1618,7 +1619,10 @@ function ruleCondText(r) {
   if (+r.dupMin > 1) p.push(`نقلته ${+r.dupMin} مصادر أو أكثر`);
   return p.join(' · ') || 'كل الأخبار';
 }
+let _arOk = false; // القائمة صالحة حتى نهاية المهمة الحالية أو أول تعديل (setPath)، فلا تُفحص من جديد لكل خبر
 function activeRules() {
+  if (_arOk) return _rulesCache.list;
+  _arOk = true; queueMicrotask(() => { _arOk = false; });
   // النسخة تشمل مجلدات المصادر لأن نطاق القاعدة قد يكون مجلداً
   const v = JSON.stringify(S.rules || {}) + '|' + Object.entries(S.feeds).map(([k, f]) => k + ':' + (f.folder || '')).join(',') + '|' + Object.entries(S.folders || {}).map(([k, f]) => k + '<' + (f.parent || '')).join(',');
   if (_rulesCache.v !== v) {
@@ -1737,6 +1741,10 @@ function dupToks(title) {
   return out;
 }
 // يُبنى مرة واحدة لكل تغيير في المقالات أو الإعداد، ويُعاد استعماله
+// ما يُستخرج من العنوان ثابت، فيُحسب مرة لكل عنوان
+const DUP_TK = new Map(), DUP_DIR = new Map();
+const memo = (m, k, f) => { let v = m.get(k); if (v === undefined) { if (m.size > 30000) m.clear(); m.set(k, v = f(k)); } return v; };
+const dupDir = t => { const n = normAr(t), up = DUP_UP.test(n), dn = DUP_DN.test(n); return up === dn ? 0 : up ? 1 : -1; };
 function dupIndex() {
   const lvl = setting('dup'), th = DUP_LEVELS[lvl] || 0, sig = ITEMS_VER + '|' + lvl + '|' + ITEMS.size;
   if (DUP.sig === sig) return DUP;
@@ -1744,38 +1752,43 @@ function dupIndex() {
   if (!th) return DUP;
   const items = [...ITEMS.values()].filter(it => S.feeds[it.feedId] && it.title).sort((a, b) => a.date - b.date);
   const tk = new Map(), df = new Map();
-  for (const it of items) tk.set(it.id, dupToks(it.title));
+  for (const it of items) tk.set(it.id, memo(DUP_TK, it.title, dupToks));
   // حرف الجر أو العطف الملتصق (بدمشق، وحلب…) يُحذف إن كانت الكلمة دونه مستعملة في عناوين أخرى
   const vocab = new Set(); for (const t of tk.values()) t.forEach(w => vocab.add(w));
   const dir = new Map();
   for (const it of items) {
     const t = new Set([...tk.get(it.id)].map(w => w.length >= 5 && /^[وبلفك]/.test(w) && vocab.has(w.slice(1)) ? w.slice(1) : w));
     tk.set(it.id, t); t.forEach(w => df.set(w, (df.get(w) || 0) + 1));
-    const n = normAr(it.title), up = DUP_UP.test(n), dn = DUP_DN.test(n); dir.set(it.id, up === dn ? 0 : up ? 1 : -1);
+    dir.set(it.id, memo(DUP_DIR, it.title, dupDir));
   }
   // الكلمات الشائعة جداً (مثل «سوريا») لا تصلح دليلاً على التشابه
   const common = Math.max(6, items.length * .05);
   for (const it of items) tk.set(it.id, [...tk.get(it.id)].filter(w => df.get(w) <= common));
-  const post = new Map();
-  for (const it of items) {
-    const A = tk.get(it.id);
+  // الأخبار مرتبة بالتاريخ: لكل كلمة قائمة أرقام الأخبار التي فيها (a)، وما خرج من نافذة 36 ساعة يُتخطى نهائياً (h)
+  const N = items.length, cnt = new Uint16Array(N), post = new Map(), T = items.map(it => tk.get(it.id)), D = items.map(it => dir.get(it.id));
+  for (let i = 0; i < N; i++) {
+    const it = items[i], A = T[i], lim = it.date - DUP_WIN;
     if (A.length >= 3) {
-      const cand = new Map();
-      for (const w of A) for (const j of post.get(w) || []) cand.set(j, (cand.get(j) || 0) + 1);
-      let best = null, bs = 0;
-      for (const [j, n] of cand) {
-        if (n < 3) continue; const b = ITEMS.get(j); if (!b || b.feedId === it.feedId || it.date - b.date > DUP_WIN) continue;
-        if (dir.get(it.id) * dir.get(j) < 0) continue; // «ارتفاع» و«انخفاض» خبران مختلفان
-        const sc = 2 * n / (A.length + tk.get(j).length); if (sc < th || sc <= bs) continue;
-        const g = groups.get(of.get(j)); if (g && g.some(x => x.feedId === it.feedId)) continue; // نسخة واحدة لكل مصدر في المجموعة
+      const cand = [];
+      for (const w of A) {
+        const l = post.get(w); if (!l) continue;
+        while (l.h < l.a.length && items[l.a[l.h]].date < lim) l.h++;
+        for (let k = l.h; k < l.a.length; k++) { const j = l.a[k]; if (!cnt[j]++) cand.push(j); }
+      }
+      let best = -1, bs = 0;
+      for (const j of cand) {
+        const n = cnt[j]; cnt[j] = 0; if (n < 3) continue; const b = items[j]; if (b.feedId === it.feedId) continue;
+        if (D[i] * D[j] < 0) continue; // «ارتفاع» و«انخفاض» خبران مختلفان
+        const sc = 2 * n / (A.length + T[j].length); if (sc < th || sc <= bs) continue;
+        const g = groups.get(of.get(b.id)); if (g && g.some(x => x.feedId === it.feedId)) continue; // نسخة واحدة لكل مصدر في المجموعة
         best = j; bs = sc;
       }
-      if (best) {
-        let gid = of.get(best); if (!gid) { gid = best; of.set(best, gid); groups.set(gid, [ITEMS.get(best)]); }
+      if (best >= 0) {
+        const b = items[best]; let gid = of.get(b.id); if (!gid) { gid = b.id; of.set(gid, gid); groups.set(gid, [b]); }
         of.set(it.id, gid); groups.get(gid).push(it);
       }
     }
-    for (const w of A) { let l = post.get(w); if (!l) post.set(w, l = []); l.push(it.id); }
+    for (const w of A) { let l = post.get(w); if (!l) post.set(w, l = { a: [], h: 0 }); l.a.push(i); }
   }
   return DUP;
 }
