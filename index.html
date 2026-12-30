@@ -922,14 +922,29 @@ const Store = {
     if (this.mode === 'local') {
       const d = lsGet(this.key, null); if (d) S = { ...S, ...d };
     } else {
+      // مستمع واحد لكل فرع: أول قيمة منه هي التحميل، وما بعدها مزامنة حية. (كانت البيانات تُحمَّل مرتين: once ثم on)
+      const got = {}, refs = []; let live = false;
+      const first = Promise.all(SNAP_KEYS.map(k => new Promise((ok, no) => {
+        const r = this.db.ref(`users/${USER.uid}/${k}`); refs.push(r);
+        r.on('value', s => {
+          if (!live) { got[k] = s.val(); return ok(); }
+          S[k] = s.val() || (k === 'settings' ? { ...DEFAULT_SETTINGS } : {});
+          if (k === 'feeds') { /* مصدر أُضيف من جهاز آخر */ Object.keys(S.feeds).forEach(id => { if (!FEED_STATUS[id] && !isPaused(S.feeds[id])) refreshFeed(id); }); }
+          scheduleRender(k); saveSnap();
+        }, no);
+      })));
+      first.catch(() => {});
+      const fail = e => { refs.forEach(r => r.off()); throw e; };
       // دون اتصال (أو إن لم يردّ الخادم خلال 8 ثوانٍ): نفتح من النسخة المحفوظة على الجهاز
-      const snap = navigator.onLine && !NET_SLOW ? await withTimeout(this.db.ref('users/' + USER.uid).once('value'), 8000) : TIMEOUT;
-      let d;
-      if (snap === TIMEOUT) {
-        d = await KV.get('snap_' + USER.uid);
-        if (!d) throw new Error('لا يوجد اتصال بالإنترنت، ولم تُحفظ بعد نسخة من حسابك على هذا الجهاز. افتح التطبيق مرة وأنت متصل.');
+      let d = {};
+      const res = navigator.onLine && !NET_SLOW ? await withTimeout(first, 8000).catch(fail) : TIMEOUT;
+      if (res === TIMEOUT) {
+        d = PEEK ? S : await KV.get('snap_' + USER.uid);
+        if (!d) fail(new Error('لا يوجد اتصال بالإنترنت، ولم تُحفظ بعد نسخة من حسابك على هذا الجهاز. افتح التطبيق مرة وأنت متصل.'));
         OFFLINE_START = true;
-      } else d = snap.val() || {};
+      }
+      d = { ...d }; for (const k in got) if (got[k] == null) delete d[k]; else d[k] = got[k]; // ما وصل من الخادم يغلب نسخة الجهاز
+      live = true;
       // أول دخول بحساب فارغ: انقل المصادر والفلاتر من الوضع المحلي إن وُجدت
       const local = lsGet('s24r_state_local', null);
       if (!OFFLINE_START && !d.feeds && local && local.feeds && Object.keys(local.feeds).length) {
@@ -939,25 +954,20 @@ const Store = {
         setTimeout(() => toast('نُقلت مصادرك وفلاترك من الوضع المحلي إلى حسابك'), 800);
       } S = { folders: {}, feeds: {}, rules: {}, states: {}, saved: {}, drafts: {}, tags: {}, itags: {}, notes: {}, ...d };
       S.settings = { ...DEFAULT_SETTINGS, ...(d.settings || {}) };
-      // مزامنة حية بين الأجهزة
-      ['folders', 'feeds', 'rules', 'states', 'saved', 'drafts', 'tags', 'itags', 'notes', 'settings'].forEach(k => {
-        // الحدث الأول يطابق ما حُمّل للتو فيُتجاهل؛ أما بعد الفتح من نسخة الجهاز فهو بيانات الخادم عند عودة الاتصال فيُطبَّق
-        let first = !OFFLINE_START;
-        this.db.ref(`users/${USER.uid}/${k}`).on('value', s => {
-          if (first) { first = false; return; }
-          S[k] = s.val() || (k === 'settings' ? { ...DEFAULT_SETTINGS } : {});
-          if (k === 'feeds') { /* مصدر أُضيف من جهاز آخر */ Object.keys(S.feeds).forEach(id => { if (!FEED_STATUS[id] && !isPaused(S.feeds[id])) refreshFeed(id); }); }
-          scheduleRender(k); saveSnap();
-        });
-      });
+      if (PEEK) { PEEK = false; peekReplay(); }
       saveSnap();
     }
     S.settings = { ...DEFAULT_SETTINGS, ...(S.settings || {}) };
   },
   write(path, val) { return this.update({ [path]: val }); },
   update(map) {
+    if (PEEK) for (const [p, v] of Object.entries(map)) { // قبل اكتمال التحقق: التعديل ينتظر في PEEK_Q
+      const o = PEEK_Q.get(p); PEEK_Q.delete(p);
+      PEEK_Q.set(p, { v: v == null ? null : clean(v), base: o ? o.base : clean(p.split('/').reduce((x, k) => x && x[k], S) || null) });
+    }
     for (const [p, v] of Object.entries(map)) setPath(S, p, v == null ? null : v);
     if (this.mode === 'local') this._saveLocal();
+    else if (PEEK) return Promise.resolve();
     else {
       const m = {}; for (const [p, v] of Object.entries(map)) m[p] = v == null ? null : clean(v);
       saveSnap(); // التعديل دون اتصال ينتظر في Firebase ويُرسل عند عودة الاتصال، ويُحفظ على الجهاز أيضاً
@@ -1010,6 +1020,22 @@ const TIMEOUT = Symbol('timeout');
 const withTimeout = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(TIMEOUT), ms))]);
 let OFFLINE_START = false;          // فُتح التطبيق من النسخة المحفوظة على الجهاز
 let NET_SLOW = false;               // لم يردّ الخادم على فحص الإذن، فلا ننتظره مرة ثانية عند تحميل البيانات
+/* الفتح الفوري: تُعرض نسخة الجهاز قبل ردّ Firebase، لمن سبق أن أُذن له على هذا الجهاز وحده (s24r_gate).
+   PEEK = true ما دام العرض من نسخة الجهاز. تعديلات القارئ في هذه الأثناء تنتظر في PEEK_Q، ثم تُطبَّق فوق بيانات الخادم. */
+let PEEK = false, NO_PEEK = false; const PEEK_Q = new Map();
+function peekReplay() {
+  const q = [...PEEK_Q]; PEEK_Q.clear();
+  for (const [p, { v, base }] of q) {
+    const [k, id, sub] = p.split('/');
+    if (k === 'states' && !sub) { // ما غيّره القارئ وحده، كي لا تُمحى نجمة أو تقدّم من جهاز آخر
+      const cur = { ...((S.states || {})[id] || {}) }, a = base || {}, b = v || {};
+      for (const f of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[f] !== b[f]) { if (f in b) cur[f] = b[f]; else if (f !== 't') delete cur[f]; }
+      Store.write(p, Object.keys(cur).some(f => f !== 't') ? cur : null);
+    } else Store.write(p, v);
+  }
+  // نسخة خبر حُذفت مع أن حالته بعد الدمج ما زالت تحتاجها
+  for (const [p, { v, base }] of q) if (v == null && base && /^saved\//.test(p)) { const id = p.slice(6), x = st(id); if (x.s || x.l || hasExtras(id)) Store.write(p, base); }
+}
 const SNAP_KEYS = ['folders', 'feeds', 'rules', 'states', 'saved', 'drafts', 'tags', 'itags', 'notes', 'settings'];
 const saveSnap = debounce(() => {
   if (Store.mode !== 'firebase' || !USER) return;
@@ -1034,11 +1060,13 @@ function useFlush() {
   USE.q = {};
   Store.db.ref(`users/${USER.uid}/usage`).update(m).catch(() => {});
 }
-function usePrune() { // لا يبقى إلا اليوم وأمس
-  if (Store.mode !== 'firebase' || !USER) return;
-  const d = (S.usage && S.usage.d) || {}, keep = [utcDay(), utcDay(Date.now() - 864e5)], m = {};
-  Object.keys(d).forEach(k => { if (!keep.includes(k)) m[k] = null; });
-  if (Object.keys(m).length) Store.db.ref(`users/${USER.uid}/usage/d`).update(m).catch(() => {});
+async function usePrune() { // لا يبقى إلا اليوم وأمس
+  if (Store.mode !== 'firebase' || !USER || OFFLINE_START) return;
+  try {
+    const r = Store.db.ref(`users/${USER.uid}/usage/d`), d = (await r.once('value')).val() || {}, keep = [utcDay(), utcDay(Date.now() - 864e5)], m = {};
+    Object.keys(d).forEach(k => { if (!keep.includes(k)) m[k] = null; });
+    if (Object.keys(m).length) await r.update(m);
+  } catch {}
 }
 // حضور هذا التبويب: يُسجَّل عند كل اتصال ويحذفه خادم Firebase تلقائياً عند الانقطاع (لعدّ الاتصالات المتزامنة)
 const PRES_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -1431,7 +1459,9 @@ async function dateFetch(id) {
   ogSave(it.feedId); refreshRender();
 }
 // الخبر نفسه من مصدرين (RSS وصفحة قسم): يظهر مرة واحدة، والأولوية لنسخة RSS
-const linkKey = u => { try { const x = new URL(u); return (x.hostname.replace(/^www\./, '') + decodeURIComponent(x.pathname).replace(/\/+$/, '')).toLowerCase(); } catch { return u || ''; } };
+const linkKeyOf = u => { try { const x = new URL(u); return (x.hostname.replace(/^www\./, '') + decodeURIComponent(x.pathname).replace(/\/+$/, '')).toLowerCase(); } catch { return u || ''; } };
+const LK = new Map(); // تحليل الرابط أثقل ما في بناء القائمة، ونتيجته ثابتة
+const linkKey = u => { let k = LK.get(u); if (k === undefined) { if (LK.size > 40000) LK.clear(); LK.set(u, k = linkKeyOf(u)); } return k; };
 function dedupeByLink(list) {
   const best = new Map();
   for (const it of list) {
@@ -1793,7 +1823,7 @@ function setFlag(id, flag, on) {
     else if (flag === 'l') { const x = ITEMS.get(id) || it; if (x.fErr && !ITEMS.has(id)) delete x.fErr; fullQueue(x); }
   }
 }
-const toggleFlag = (id, f) => setFlag(id, f, !st(id)[f]);
+const toggleFlag = (id, f) => { _quiet = 0; setFlag(id, f, !st(id)[f]); };
 // olderMs: تعليم ما هو أقدم من مدة معيّنة فقط (من قائمة السهم بجانب الزر)
 function markAllRead(olderMs) {
   let list = currentItems(); if (olderMs) { const lim = Date.now() - olderMs; list = list.filter(it => it.date < lim); }
@@ -2008,47 +2038,78 @@ function renderListHead() {
   $('.lh-s').classList.toggle('hidden', isDrafts); $('.lh-r').classList.toggle('hidden', isDrafts);
 }
 
+// القائمة تُرسم دفعات: 60 بطاقة، ثم 60 كلما اقترب التمرير من آخرها (حتى 600)
+const LIST_STEP = 60, LIST_MAX = 600; let LIST_N = LIST_STEP, LIST = [];
+const cardsOn = () => setting('view') === 'cards' && VIEW.type !== 'drafts';
+function rowEl(h) { _tpl.innerHTML = h; const el = _tpl.content.firstElementChild; el._h = h; return el; }
+function growList() {
+  const box = $('#items'); if (fullPage() || VIEW.type === 'drafts' || !box.clientHeight) return;
+  const cards = cardsOn(), n0 = LIST_N;
+  while (LIST_N < LIST.length && box.scrollTop + box.clientHeight > box.scrollHeight - 1500) {
+    const fr = document.createDocumentFragment();
+    for (const id of LIST.slice(LIST_N, LIST_N + LIST_STEP)) { const it = getItem(id); if (it) fr.append(rowEl(itemRow(it, cards))); }
+    LIST_N += LIST_STEP; box.append(fr);
+  }
+  if (LIST_N !== n0 && cards) watchThumbs(box);
+}
+$('#items').addEventListener('scroll', growList, { passive: true });
+// تحديث بطاقات بعينها دون حساب القائمة كلها. يعيد false إن لم تكن آخر بطاقة مطلوبة مرسومة
+function patchCards(ids) {
+  if (fullPage() || VIEW.type === 'drafts') return false;
+  const box = $('#items'), cards = cardsOn(); let ok = false;
+  for (const id of ids) {
+    if (!id) continue;
+    const el = box.querySelector(`.it[data-item="${CSS.escape(id)}"]`), it = getItem(id); ok = !!(el && it); if (!ok) continue;
+    const n = rowEl(itemRow(it, cards));
+    if (el._h !== n._h) el.replaceWith(n); else el.className = n.className;
+  }
+  return ok;
+}
 function renderList() {
   const m = $('#main'), dash = fullPage();
   m.classList.toggle('dash-mode', dash);
   if (dash) { $('#m-u').classList.add('hidden'); $('#m-q').classList.remove('hidden'); $('#m-r').classList.remove('hidden'); m.classList.remove('cards-mode'); m.classList.add('pop'); return VIEW.type === 'trend' ? renderTrend($('#dash')) : renderDash($('#dash')); }
   renderListHead();
   const box = $('#items');
-  const cards = setting('view') === 'cards' && VIEW.type !== 'drafts';
+  const cards = cardsOn();
   box.classList.toggle('cards', cards); m.classList.toggle('cards-mode', cards); m.classList.toggle('pop', cards);
   if (VIEW.type === 'drafts') return renderDraftList(box);
   const list = currentItems();
   const nNew = HELD.size ? currentItems({ held: true }).length - list.length : 0, pill = $('#new-pill');
   pill.classList.toggle('hidden', nNew < 1); if (nNew > 0) pill.innerHTML = `${ico('up')}<span>${nNew === 1 ? 'خبر جديد' : nNew === 2 ? 'خبران جديدان' : fmtN(nNew) + (nNew <= 10 ? ' أخبار جديدة' : ' خبراً جديداً')}</span>`;
+  LIST = list.slice(0, LIST_MAX).map(it => it.id);
   if (!list.length) { box.innerHTML = emptyState(); box._h = null; return; }
-  patchList(box, list.slice(0, 600).map(it => {
-    const f = S.feeds[it.feedId] || { title: it.feedTitle || '' }; const s = st(it.id); const m = matchRules(it);
-    const pinned = ['all', 'folder', 'feed', 'rule'].includes(VIEW.type) && !s.r && isPinned(it);
-    const hl = m.find(r => r.action === 'highlight');
-    const chips = m.filter(r => r.action === 'highlight').map(r => `<span class="chip" style="background:${esc(r.color)}22;color:${esc(r.color)}">${esc(r.name)}</span>`).join('');
-    const th = it.image ? `<img class="it-th" src="${esc(it.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
-    const id = esc(it.id);
-    const dg = VIEW.type !== 'feed' && dupGroup(it.id), others = dg ? dg.filter(x => x.id !== it.id) : [];
-    const gid = others.length ? dupIndex().of.get(it.id) : '', dOpen = gid && DUP_OPEN.has(gid);
-    const dupLine = !others.length ? '' : cards
-      ? `<span class="dupc" title="نقلته أيضاً: ${esc(others.map(dupFeedName).join('، '))}">${ico('copy')}<span dir="ltr">+${others.length}</span></span>`
-      : `<button class="dup-b${dOpen ? ' open' : ''}" data-act="dup-open" data-id="${esc(gid)}">${ico('copy')}<span>نقلته أيضاً: ${esc(others.slice(0, 2).map(dupFeedName).join('، '))}${others.length > 2 ? ` <b dir="ltr">+${others.length - 2}</b>` : ''}</span>${ico('chev', 'dn')}</button>${dOpen ? `<div class="dup-list">${dupRows(dg, it.id)}</div>` : ''}`;
-    return `<div class="it${s.r ? '' : ' unread'}${it.id === SEL ? ' sel' : ''}${hl ? ' hl' : ''}" data-item="${id}"${hl ? ` style="--hl:${esc(hl.color)}"` : ''}>${cards ? th : ''}
-      <div class="it-main">
-        <div class="it-meta"><span class="dot"></span><img src="${esc(favicon(f.siteUrl || f.url || it.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'"><span class="src">${esc(f.title || hostOf(it.link))}</span><span class="tm">· ${tmTxt(it)}</span>
-          ${(n => n ? `<span class="popn" title="قُرئ ${n} مرة في آخر 7 أيام">${ico('eye')}${fmtN(n)}</span>` : '')(popN(it))}<span class="it-flags">${pinned ? `<span title="مثبّت حتى تقرأه">${ico('pin', 'f-pin')}</span>` : ''}${s.s ? ico('star', 'f-star') : ''}${s.l ? ico('clock', 'f-later') : ''}</span>${chips}${cards ? dupLine : ''}</div>
-        <div class="it-title">${esc(it.title)}</div>
-        ${it.text && !cards ? `<div class="it-snip">${esc(it.text.slice(0, 180))}</div>` : ''}${cards ? '' : dupLine}
-      </div>
-      ${cards ? '' : th}
-      <div class="it-acts"><span class="it-time">${tmTxt(it)}</span><span class="sp"></span>
-        <button class="ia" data-act="it-more" data-id="${id}" title="المزيد">${ico('more')}</button>
-        <button class="ia" data-act="it-read" data-id="${id}" title="${s.r ? 'تعليم كغير مقروء' : 'تعليم كمقروء'}">${ico(s.r ? 'unread' : 'rdot')}</button>
-        <button class="ia${s.l ? ' on' : ''}" data-act="it-later" data-id="${id}" title="${s.l ? 'إزالة من «للقراءة لاحقاً»' : 'حفظ للقراءة لاحقاً'}">${ico('clock')}</button>
-      </div>
-    </div>`;
-  }));
+  const at = SEL ? LIST.indexOf(SEL) : -1; if (at >= LIST_N) LIST_N = at + 30; // المقالة المفتوحة مرسومة دائماً
+  patchList(box, list.slice(0, Math.min(LIST_N, LIST_MAX)).map(it => itemRow(it, cards)));
   if (cards) watchThumbs(box);
+  growList();
+}
+function itemRow(it, cards) {
+  const f = S.feeds[it.feedId] || { title: it.feedTitle || '' }; const s = st(it.id); const m = matchRules(it);
+  const pinned = ['all', 'folder', 'feed', 'rule'].includes(VIEW.type) && !s.r && isPinned(it);
+  const hl = m.find(r => r.action === 'highlight');
+  const chips = m.filter(r => r.action === 'highlight').map(r => `<span class="chip" style="background:${esc(r.color)}22;color:${esc(r.color)}">${esc(r.name)}</span>`).join('');
+  const th = it.image ? `<img class="it-th" src="${esc(it.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
+  const id = esc(it.id);
+  const dg = VIEW.type !== 'feed' && dupGroup(it.id), others = dg ? dg.filter(x => x.id !== it.id) : [];
+  const gid = others.length ? dupIndex().of.get(it.id) : '', dOpen = gid && DUP_OPEN.has(gid);
+  const dupLine = !others.length ? '' : cards
+    ? `<span class="dupc" title="نقلته أيضاً: ${esc(others.map(dupFeedName).join('، '))}">${ico('copy')}<span dir="ltr">+${others.length}</span></span>`
+    : `<button class="dup-b${dOpen ? ' open' : ''}" data-act="dup-open" data-id="${esc(gid)}">${ico('copy')}<span>نقلته أيضاً: ${esc(others.slice(0, 2).map(dupFeedName).join('، '))}${others.length > 2 ? ` <b dir="ltr">+${others.length - 2}</b>` : ''}</span>${ico('chev', 'dn')}</button>${dOpen ? `<div class="dup-list">${dupRows(dg, it.id)}</div>` : ''}`;
+  return `<div class="it${s.r ? '' : ' unread'}${it.id === SEL ? ' sel' : ''}${hl ? ' hl' : ''}" data-item="${id}"${hl ? ` style="--hl:${esc(hl.color)}"` : ''}>${cards ? th : ''}
+    <div class="it-main">
+      <div class="it-meta"><span class="dot"></span><img src="${esc(favicon(f.siteUrl || f.url || it.link))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'"><span class="src">${esc(f.title || hostOf(it.link))}</span><span class="tm">· ${tmTxt(it)}</span>
+        ${(n => n ? `<span class="popn" title="قُرئ ${n} مرة في آخر 7 أيام">${ico('eye')}${fmtN(n)}</span>` : '')(popN(it))}<span class="it-flags">${pinned ? `<span title="مثبّت حتى تقرأه">${ico('pin', 'f-pin')}</span>` : ''}${s.s ? ico('star', 'f-star') : ''}${s.l ? ico('clock', 'f-later') : ''}</span>${chips}${cards ? dupLine : ''}</div>
+      <div class="it-title">${esc(it.title)}</div>
+      ${it.text && !cards ? `<div class="it-snip">${esc(it.text.slice(0, 180))}</div>` : ''}${cards ? '' : dupLine}
+    </div>
+    ${cards ? '' : th}
+    <div class="it-acts"><span class="it-time">${tmTxt(it)}</span><span class="sp"></span>
+      <button class="ia" data-act="it-more" data-id="${id}" title="المزيد">${ico('more')}</button>
+      <button class="ia" data-act="it-read" data-id="${id}" title="${s.r ? 'تعليم كغير مقروء' : 'تعليم كمقروء'}">${ico(s.r ? 'unread' : 'rdot')}</button>
+      <button class="ia${s.l ? ' on' : ''}" data-act="it-later" data-id="${id}" title="${s.l ? 'إزالة من «للقراءة لاحقاً»' : 'حفظ للقراءة لاحقاً'}">${ico('clock')}</button>
+    </div>
+  </div>`;
 }
 // تحديث القائمة دون هدم البطاقات التي لم تتغير: تبقى صورها محمّلة وحالة المؤشر عليها، فلا ترتجف أثناء جلب المصادر
 const _tpl = document.createElement('template');
@@ -2063,7 +2124,7 @@ function patchList(box, rows) {
   for (const [id, h] of want) {
     let el = keep.get(id);
     if (el) { const c = /^<div class="([^"]*)"/.exec(h); if (c && el.className !== c[1].replace(/&amp;/g, '&')) el.className = c[1]; } // ما غيّرته الصفحة مباشرة (مثل sel)
-    else { _tpl.innerHTML = h; el = _tpl.content.firstElementChild; el._h = h; }
+    else el = rowEl(h);
     if (el === cur) cur = cur.nextSibling; else box.insertBefore(el, cur);
   }
 }
@@ -2477,7 +2538,7 @@ $('#reader').addEventListener('scroll', () => {
 }, { passive: true });
 // النقر على الخلفية المعتمة يغلق النافذة المنبثقة
 $('#reader').addEventListener('mousedown', e => { if (e.target.id === 'reader' && $('#main').classList.contains('pop')) closeReader(); });
-function closeReader() { SEL = null; $('#main').classList.remove('reading'); renderList(); renderReader(); }
+function closeReader() { const old = SEL; SEL = null; $('#main').classList.remove('reading'); _quiet = performance.now() + 350; if (patchCards([old])) scheduleRender(); else renderList(); renderReader(); }
 
 /* ---------- المسودات (إرسال الخبر إلى الكتابة) ---------- */
 function draftsSorted() { return Object.entries(S.drafts || {}).sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0)); }
@@ -2528,10 +2589,12 @@ function draftHtml(d) {
 }
 
 /* ---------- العرض المجمّع ---------- */
-let _rq = 0, _rkeys = new Set();
+let _rq = 0, _rkeys = new Set(), _rqT = 0, _quiet = 0; // _quiet: بعد فتح مقالة تتأخر إعادة حساب القائمة قليلاً، فتظهر المقالة أولاً
 function scheduleRender(key) {
   if (key) _rkeys.add(key);
   if (_rq) return;
+  const w = _quiet - performance.now();
+  if (w > 0) { if (!_rqT) _rqT = setTimeout(() => { _rqT = 0; scheduleRender(); }, w); return; }
   _rq = requestAnimationFrame(() => {
     _rq = 0; const keys = _rkeys; _rkeys = new Set();
     renderSide(); renderList();
@@ -2556,19 +2619,19 @@ function renderAll() { applyTheme(); renderSide(); renderList(); renderReader(tr
 const NAV = []; let NAV_ON = false, NAV_RESTORE = false, EXIT_AT = 0;
 const siteOrigin = u => { try { return new URL(u).origin + '/'; } catch { return ''; } };
 const homeView = () => ({ type: setting('start') === 'all' ? 'all' : 'dash' });
-const navSnap = () => ({ v: JSON.parse(JSON.stringify(VIEW)), sel: SEL, y: $('#items').scrollTop, dy: $('#dash').scrollTop, ry: SEL ? $('#reader').scrollTop : 0 });
+const navSnap = () => ({ v: JSON.parse(JSON.stringify(VIEW)), sel: SEL, n: LIST_N, y: $('#items').scrollTop, dy: $('#dash').scrollTop, ry: SEL ? $('#reader').scrollTop : 0 });
 const navKey = s => JSON.stringify(s.v) + '|' + (s.sel || '');
 function navArm() { if (NAV_ON && !(history.state && history.state.s24g)) history.pushState({ s24g: 1 }, ''); }
 function navPush() {
   if (!NAV_ON || NAV_RESTORE) return;
   const s = navSnap(), top = NAV[NAV.length - 1];
-  if (!top || navKey(top) !== navKey(s)) { NAV.push(s); if (NAV.length > 60) NAV.shift(); }
+  if (!top || navKey(top) !== navKey(s)) { NAV.push(s); if (NAV.length > 60) NAV.shift(); } else NAV[NAV.length - 1] = s; // الصفحة نفسها: يُحدَّث موضع التمرير
   navArm();
 }
 function navRestore(s) {
   NAV_RESTORE = true;
   try {
-    if (JSON.stringify(s.v) !== JSON.stringify(VIEW)) setView(s.v);
+    if (JSON.stringify(s.v) !== JSON.stringify(VIEW)) { setView(s.v); if (s.n > LIST_N) { LIST_N = s.n; renderList(); } }
     if (s.sel && getItem(s.sel)) { if (SEL !== s.sel) openItem(s.sel); } else if (SEL) closeReader();
     const y = s.y, dy = s.dy, ry = s.ry;
     requestAnimationFrame(() => { $('#items').scrollTop = y; $('#dash').scrollTop = dy; if (SEL) $('#reader').scrollTop = ry; });
@@ -2602,17 +2665,19 @@ addEventListener('pointerdown', () => { if (!EXIT_AT) navArm(); }, true);
 
 function setView(v, sel = null) {
   navPush();
-  VIEW = v; SEL = sel; KEEP_VIS.clear(); HELD.clear(); TOUCHED = false; DAY = ''; if (v.type !== 'dash' && v.type !== 'trend') DASH_CTX = [];
+  VIEW = v; SEL = sel; LIST_N = LIST_STEP; KEEP_VIS.clear(); HELD.clear(); TOUCHED = false; DAY = ''; if (v.type !== 'dash' && v.type !== 'trend') DASH_CTX = [];
   $('#main').classList.toggle('reading', !!sel);
   $('#side').classList.remove('open');
   renderAll(); $('#items').scrollTop = 0; $('#dash').scrollTop = 0;
 }
 function openItem(id) {
   if (!SEL) navPush(); // من القائمة إلى مقالة خطوة؛ التنقل بين المقالات ليس خطوة
-  SEL = id; KEEP_VIS.add(id); TOUCHED = true; $('#main').classList.add('reading');
+  const old = SEL; SEL = id; KEEP_VIS.add(id); TOUCHED = true; $('#main').classList.add('reading');
+  _quiet = performance.now() + 350;
   if (setting('autoRead') && !isRead(id)) setFlag(id, 'r', true);
   popSchedule(id);
-  renderList(); renderReader();
+  if (patchCards([old, id])) scheduleRender(); else renderList();
+  renderReader();
   const el = $(`[data-item="${CSS.escape(id)}"]`); if (el) el.scrollIntoView({ block: 'nearest' });
 }
 function moveSel(d) {
@@ -2647,7 +2712,7 @@ async function loadFullText(id) {
    ========================================================= */
 const popAk = link => hash('a|' + linkKey(link));
 const popFk = url => url ? hash('f|' + String(url).trim().replace(/^https?:\/\/(www\.)?/i, '').replace(/\/+$/, '').toLowerCase()) : '';
-const popOn = () => Store.mode === 'firebase' && !!USER && !!Store.db;
+const popOn = () => Store.mode === 'firebase' && !PEEK && !!USER && !!Store.db;
 const POP_TTL = 10 * 60e3, POP_TOP_TTL = 30 * 60e3, POP_DWELL = 2500;
 const POP = { top: null, topAt: 0, live: {}, feed: {}, hl: {}, hf: {}, sites: null, sitesAt: 0, load: new Set(), err: '', st: null, topLive: 0, watch: false };
 const VIRT = new Map();           // خبر من الترتيب ليس في مصادر هذا المستخدم: يُفتح في القارئ كأي خبر
@@ -3405,7 +3470,7 @@ function feedStatsOne(id) {
 }
 // إذا أعاد الزر المستخدمَ إلى وضع جهازه نفسه، يرجع الإعداد إلى «تلقائي» فلا يضيع بضغطة
 function toggleTheme() { const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; Store.write('settings/theme', next === (mq.matches ? 'dark' : 'light') ? 'auto' : next); applyTheme(); renderSide(); }
-async function logout() { if (confirm('تسجيل الخروج من حسابك؟')) { await firebase.auth().signOut(); location.reload(); } }
+async function logout() { if (confirm('تسجيل الخروج من حسابك؟')) { lsSet('s24r_gate', null); await firebase.auth().signOut(); location.reload(); } }
 // أيقونات الشريط: الانتقال بين الأقسام (وعلى الجوال تفتح اللوحة الجانبية)
 function railGo(k) {
   const mob = innerWidth <= 760, side = $('#side');
@@ -4039,8 +4104,8 @@ async function authAction(kind) {
 const emailKey = e => (e || '').trim().toLowerCase().replace(/\./g, ',');
 let IS_ADMIN = false, STARTED = false, GATE_REF = null, ACC_REQ = {};
 async function gate(u) {
-  if (!u || !u.email) return gateScreen('noemail');
-  if (!u.emailVerified) return gateScreen('verify');
+  if (!u || !u.email) return peekEnd() || gateScreen('noemail');
+  if (!u.emailVerified) return peekEnd() || gateScreen('verify');
   const db = Store.db, k = emailKey(u.email);
   let adm = false, ok = false, req = null;
   // آخر إذن ناجح لهذا الحساب على هذا الجهاز: يُعتمد عليه فقط حين لا يوجد اتصال
@@ -4054,7 +4119,8 @@ async function gate(u) {
     if (e === TIMEOUT && lastOk) { NET_SLOW = true; IS_ADMIN = !!last.adm; if (!STARTED) { STARTED = true; start(); } return; }
     return gateScreen('error', e === TIMEOUT ? 'لا يوجد اتصال بالإنترنت. اتصل مرة واحدة ليُفتح التطبيق، وبعدها يعمل دون اتصال.' : e.message);
   }
-  lsSet('s24r_gate', ok ? { uid: u.uid, ok: true, adm } : null);
+  lsSet('s24r_gate', ok ? { uid: u.uid, ok: true, adm, em: u.email, nm: u.displayName || '' } : null);
+  if (!ok && peekEnd()) return;
   IS_ADMIN = adm;
   if (ok) {
     if (GATE_REF) { GATE_REF.off(); GATE_REF = null; }
@@ -4072,6 +4138,7 @@ async function gate(u) {
   }
 }
 function gateScreen(kind, msg = '') {
+  NO_PEEK = true;
   const a = $('#auth'); a.classList.remove('hidden');
   const em = `<b dir="ltr">${esc((USER && USER.email) || '')}</b>`;
   const T = {
@@ -4504,7 +4571,7 @@ document.addEventListener('click', async e => {
       case 'json-export': download('s24nreader-backup.json', JSON.stringify({ ...S, states: undefined }, null, 2), 'application/json'); break;
       case 'clear-cache': if (confirm('مسح المقالات المخزّنة مؤقتاً؟ (لن تُحذف مصادرك أو المحفوظات)')) { IDB.clear(); ITEMS.clear(); ITEMS_VER++; closeModal(); renderAll(); refreshAll(); } break;
       case 'logout': logout(); break;
-      case 'gate-out': firebase.auth().signOut().then(() => location.reload()); break;
+      case 'gate-out': lsSet('s24r_gate', null); firebase.auth().signOut().then(() => location.reload()); break;
       case 'gate-check': USER.reload().then(() => USER.getIdToken(true)).then(() => gate(firebase.auth().currentUser)).catch(e => gateScreen('error', e.message)); break;
       case 'gate-resend': USER.sendEmailVerification().then(() => toast('أُعيد إرسال رابط التأكيد')).catch(e => toast(AUTH_ERR[e.code] || e.message)); break;
       case 'access-admin': accessAdmin(); break;
@@ -4581,20 +4648,46 @@ function showBanner() {
 const hideBannerIfOk = () => { if (workerUrl()) $('#banner').classList.add('hidden'); };
 
 /* ---------- التشغيل ---------- */
-async function start() {
-  await IDB.open();
-  const cached = await IDB.all();
-  try { await Store.load(); } catch (e) { STARTED = false; return gateScreen('error', e.message); }
+function loadCached(cached) {
   for (const c of cached) {
-    if (!S.feeds[c.feedId]) { IDB.del(c.feedId); continue; }
     FEED_STATUS[c.feedId] = { fetchedAt: c.fetchedAt, error: '' }; if (c.sig != null) FEED_SIG[c.feedId] = c.sig;
     (c.items || []).forEach(it => { ITEMS.set(it.id, it); if (it.full) FULLTEXT.set(it.id, it.full); });
   }
-  ITEMS_VER++; queueDates();
+}
+function openApp() { // أول رسم للتطبيق
   $('#auth').classList.add('hidden');
-  VIEW = { type: setting('start') === 'all' ? 'all' : 'dash' }; SEL = null;
-  renderAll(); showBanner(); setupTimer(); pruneStates(); usePrune(); usePresence();
-  NAV_ON = true; navArm();
+  VIEW = homeView(); SEL = null;
+  renderAll(); NAV_ON = true; navArm();
+}
+// الفتح الفوري من نسخة الجهاز، والتحقق من الإذن والمزامنة يجريان في الوقت نفسه (boot ← gate ← start)
+async function peek() {
+  const g = lsGet('s24r_gate', null); if (!g || !g.ok || !g.uid) return;
+  const [d, cached] = await Promise.all([KV.get('snap_' + g.uid), IDB.open().then(() => IDB.all())]);
+  if (!d || STARTED || NO_PEEK || (USER && USER.uid !== g.uid)) return; // سبقنا الخادم، أو لا إذن
+  PEEK = true; Store.mode = 'firebase';
+  if (!USER) USER = { uid: g.uid, email: g.em || '', displayName: g.nm || '', stub: true };
+  S = { folders: {}, feeds: {}, rules: {}, states: {}, saved: {}, drafts: {}, tags: {}, itags: {}, notes: {}, ...d };
+  S.settings = { ...DEFAULT_SETTINGS, ...(d.settings || {}) };
+  loadCached(cached); ITEMS_VER++;
+  openApp();
+}
+// لا إذن (أو خرج صاحب الحساب): يُمسح الإذن المحفوظ، وتُعاد الصفحة فارغة إن كانت الأخبار معروضة
+function peekEnd() {
+  NO_PEEK = true; lsSet('s24r_gate', null);
+  if (!PEEK) return false;
+  $('#auth').innerHTML = ''; $('#auth').classList.remove('hidden'); location.reload(); return true;
+}
+async function start() {
+  const peeked = PEEK, cachedP = peeked ? null : IDB.open().then(() => IDB.all());
+  try { await Store.load(); } catch (e) { STARTED = false; return gateScreen('error', e.message); }
+  if (!peeked) loadCached(await cachedP);
+  for (const id of Object.keys(FEED_STATUS)) if (!S.feeds[id]) { // مصدر حُذف (ربما من جهاز آخر)
+    IDB.del(id); delete FEED_STATUS[id]; delete FEED_SIG[id];
+    for (const it of ITEMS.values()) if (it.feedId === id) ITEMS.delete(it.id);
+  }
+  ITEMS_VER++; queueDates();
+  if (peeked) { $('#auth').classList.add('hidden'); applyTheme(); scheduleRender(); } else openApp();
+  showBanner(); setupTimer(); pruneStates(); usePrune(); usePresence();
   setTimeout(() => { popNeed('day'); popPrune(); }, 5000); // ترتيب القراءات لشارات القوائم، وتنظيف الأيام القديمة
   setOffline(!navigator.onLine || OFFLINE_START);
   // تنظيف لمرة واحدة: نِسَب قراءة سُجّلت لمقالات بلا نص حقيقي (قبل اعتماد عدّ الأسطر)
@@ -4618,7 +4711,7 @@ function setOffline(on) {
 addEventListener('offline', () => { if (STARTED || Store.mode === 'local') setOffline(true); });
 addEventListener('online', () => {
   setOffline(false);
-  if (!STARTED) { if (USER) gate(USER); return; } // فُتحت شاشة «لا يوجد اتصال» قبل التشغيل
+  if (!STARTED) { if (USER && !USER.stub) gate(USER); return; } // فُتحت شاشة «لا يوجد اتصال» قبل التشغيل
   NET_SLOW = false;
   if (OFFLINE_START) { OFFLINE_START = false; if (USER) USER.getIdToken(true).catch(() => {}); }
   refreshAll();
@@ -4645,14 +4738,19 @@ async function boot() {
   applyTheme();
   if (!CONFIG.FIREBASE) { Store.mode = 'local'; return start(); }
   try {
+    peek().catch(e => console.warn('peek', e));
     const v = '10.12.2', b = `https://www.gstatic.com/firebasejs/${v}/`;
     await loadScript(b + 'firebase-app-compat.js');
     await Promise.all([loadScript(b + 'firebase-auth-compat.js'), loadScript(b + 'firebase-database-compat.js')]);
     firebase.initializeApp(CONFIG.FIREBASE);
     Store.mode = 'firebase'; Store.db = firebase.database();
-    firebase.auth().onAuthStateChanged(u => { if (u) { USER = u; gate(u); } else { USER = null; renderAuth('in'); } });
+    firebase.auth().onAuthStateChanged(u => {
+      if (PEEK && USER && (!u || u.uid !== USER.uid)) return void peekEnd();
+      if (u) { USER = u; gate(u); } else { peekEnd(); USER = null; renderAuth('in'); }
+    });
   } catch (e) {
     // لا نفتح «الوضع المحلي» الفارغ (كان يتجاوز إذن الدخول)، بل ننتظر الاتصال
+    NO_PEEK = true;
     const off = !navigator.onLine, a = $('#auth'); a.classList.remove('hidden');
     a.innerHTML = `<div class="auth-card"><h3 style="margin:0 0 12px;text-align:center">${off ? 'لا يوجد اتصال بالإنترنت' : 'تعذّر الاتصال'}</h3><p class="sub" style="line-height:1.9">${off ? 'افتح التطبيق مرة واحدة وأنت متصل ليُحفظ على هذا الجهاز، وبعدها يعمل دون اتصال. ستُفتح الصفحة تلقائياً عند عودة الاتصال.' : 'تعذّر تحميل خدمة الدخول (Firebase). تأكد من أن الإنترنت يعمل فعلاً على شبكتك، ثم أعد المحاولة.'}</p><button class="btn" onclick="location.reload()">إعادة المحاولة</button></div>`;
     addEventListener('online', () => location.reload(), { once: true });
